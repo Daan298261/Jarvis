@@ -8,6 +8,7 @@ from sqlalchemy import select
 from ..config import AppSettings, load_settings
 from ..db.models import CodingUsageSample
 from ..db.session import SessionLocal
+from .antigravity import antigravity_status
 from .catalog import probe_cursor_models
 
 LOCAL_SUCCESS_KEEP_THRESHOLD = 0.80
@@ -205,7 +206,12 @@ async def recommendation_prompt_block(prompt: str, task_class: str) -> str:
 def workers_snapshot(settings: AppSettings | None = None) -> list[dict[str, Any]]:
     probe = probe_cursor_models(settings)
     cursor_status = probe.get("status") or "not_connected"
+    neon = antigravity_status(settings or load_settings())
     return [
+        {
+            "id": "antigravity", "name": "Gemini 4 Neon (Antigravity)",
+            "available": neon["available"], "status": neon["status"], "detail": neon["detail"],
+        },
         {
             "id": "deterministic",
             "name": "Deterministic tools",

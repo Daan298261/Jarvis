@@ -4283,7 +4283,18 @@ export type CodingDecisionInboxItem = {
   resolution: string
 }
 
+export type CodingAntigravityStatus = {
+  available: boolean
+  status: string
+  detail: string
+  models: string[]
+  remote: boolean
+  automatic: boolean
+  billing: string
+}
+
 export type CodingOverview = {
+  antigravity?: CodingAntigravityStatus
   workers?: { id?: string; name?: string; available?: boolean; status?: string }[]
   models?: { status?: string }
   usage?: Record<string, unknown>
