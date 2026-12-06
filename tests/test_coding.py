@@ -132,7 +132,8 @@ async def test_coding_api_models_and_route(jarvis_env, monkeypatch):
         json={"prompt": "add a pytest for the recovery helper", "task_class": "software engineering"},
     )
     assert routed.status_code == 200
-    assert routed.json()["worker"] in {"local", "deterministic", "cursor_acp"}
+    assert routed.json()["worker"] in {"local", "antigravity", "unavailable"}
+    assert routed.json()["paid"] is False
     overview = client.get("/api/coding")
     assert overview.status_code == 200
     assert "workers" in overview.json()

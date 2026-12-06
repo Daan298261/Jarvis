@@ -4285,6 +4285,7 @@ export type CodingDecisionInboxItem = {
 
 export type CodingAntigravityStatus = {
   available: boolean
+  local_available: boolean
   status: string
   detail: string
   models: string[]

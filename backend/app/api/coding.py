@@ -21,7 +21,7 @@ from ..agent.worktrees import WorktreeError, get_coding_task, list_coding_tasks
 from ..auth import require_owner_private_key
 from ..coding.antigravity import AntigravityError, antigravity_status, apply_edit, generate_text, propose_edits
 from ..coding.catalog import probe_cursor_models
-from ..coding.routing import recommend_worker, recommendation_dict, workers_snapshot
+from ..coding.routing import resolve_coding_route, recommendation_dict, workers_snapshot
 from ..coding.usage import record_usage, usage_summary
 from ..config import load_settings
 from ..mcp_server import SERVER, jarvis_mcp_manifest
@@ -63,16 +63,20 @@ class UsageIn(BaseModel):
     estimated_cost_usd: float | None = None
 
 
+RuntimePolicy = Literal["local-only", "local-first", "best-result", "cost-optimized"]
+
+
 class RouteIn(BaseModel):
     prompt: str
     task_class: str = "software engineering"
+    runtime_policy: RuntimePolicy = "local-first"
+    model: str = "auto"
 
 
 class AntigravityTextIn(BaseModel):
     prompt: str = Field(min_length=1, max_length=128000)
-    model: str = "gemini-4-neon-medium"
-    consent_send_to_google: bool = Field(default=False, strict=True)
-    runtime_policy: Literal["local-only", "local-first", "best-result", "cost-optimized"] = "local-first"
+    model: str = "auto"
+    runtime_policy: RuntimePolicy = "local-first"
 
 
 class AntigravityCodingIn(AntigravityTextIn):
@@ -132,22 +136,19 @@ async def coding_antigravity_status():
 
 @router.post("/antigravity/generate", dependencies=[Depends(require_owner_private_key)])
 async def coding_antigravity_generate(body: AntigravityTextIn):
-    if body.runtime_policy == "local-only":
-        raise HTTPException(403, "The selected runtime policy stays on this PC.")
     try:
-        return await generate_text(body.prompt, body.model, body.consent_send_to_google, load_settings())
+        return await generate_text(body.prompt, body.model, load_settings(), body.runtime_policy)
     except AntigravityError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
 
 
 @router.post("/antigravity/propose", dependencies=[Depends(require_owner_private_key)])
 async def coding_antigravity_propose(body: AntigravityCodingIn):
-    if body.runtime_policy == "local-only":
-        raise HTTPException(403, "The selected runtime policy stays on this PC.")
     try:
         return await propose_edits(
-            body.prompt, body.model, body.consent_send_to_google, load_settings(),
+            body.prompt, body.model, load_settings(),
             task_id=body.task_id, files=body.files, new_files=body.new_files,
+            runtime_policy=body.runtime_policy,
         )
     except AntigravityError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
@@ -185,7 +186,10 @@ async def add_coding_usage(body: UsageIn):
 
 @router.post("/route")
 async def coding_route(body: RouteIn):
-    rec = await recommend_worker(body.prompt, body.task_class)
+    try:
+        rec = await resolve_coding_route(body.prompt, body.task_class, body.model, body.runtime_policy)
+    except AntigravityError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
     return recommendation_dict(rec)
 
 

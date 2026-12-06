@@ -38,7 +38,7 @@ def main() -> None:
             status = client.get("/api/coding/antigravity")
             assert status.json()["available"], status.json()
             text = client.post("/api/coding/antigravity/generate", json={
-                "prompt": "Reply exactly ANZU_NEON_OK.", "consent_send_to_google": True,
+                "prompt": "Reply exactly ANZU_NEON_OK.", "runtime_policy": "best-result",
             })
             assert text.status_code == 200 and "ANZU_NEON_OK" in text.json()["response"], text.text
             print("LIVE ANZU /generate: ANZU_NEON_OK", flush=True)
@@ -47,7 +47,6 @@ def main() -> None:
             proposal = client.post("/api/coding/antigravity/propose", json={
                 "task_id": "neon-synthetic", "files": ["simple.py"],
                 "prompt": "Fix add(a,b) so it adds a and b. Make no other changes.",
-                "consent_send_to_google": True,
             })
             assert proposal.status_code == 200, proposal.text
             response = proposal.json()

@@ -2,7 +2,7 @@ import { useEffect, useState, type FormEvent } from "react"
 import { api, formatCodingError, getSelectedRuntimePolicy, type CodingAntigravityStatus, type CodingTaskRecord } from "../api"
 
 type Edit = { path: string; beforeSha256: string | null; content: string }
-type TextResult = { model: string; response: string }
+type TextResult = { model: string; response: string; provider?: "local" | "antigravity"; fallback?: boolean }
 type CodeResult = { model: string; task_id: string; summary: string; edits: Edit[]; applied: false }
 
 export function AntigravityCoding({
@@ -12,21 +12,23 @@ export function AntigravityCoding({
   status?: CodingAntigravityStatus
   task?: CodingTaskRecord | null
 }) {
-  const [model, setModel] = useState("gemini-4-neon-medium")
+  const [model, setModel] = useState("auto")
   const [mode, setMode] = useState<"generate" | "propose">("generate")
   const [prompt, setPrompt] = useState("")
   const [files, setFiles] = useState("")
   const [newFiles, setNewFiles] = useState("")
-  const [consent, setConsent] = useState(false)
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState<TextResult | CodeResult | null>(null)
   const [applied, setApplied] = useState<string[]>([])
   const [error, setError] = useState("")
   const [runtimePolicy, setRuntimePolicy] = useState(getSelectedRuntimePolicy)
   const localOnly = runtimePolicy === "local-only"
-  const canSend = status?.available && !localOnly
+  const cloudReady = status?.available && !localOnly
+  const localReady = status?.local_available
+  const canRun = model === "local" ? mode === "generate" && localReady
+    : model === "auto" && mode === "generate" ? cloudReady || localReady : cloudReady
   useEffect(() => {
-    const refresh = () => { setRuntimePolicy(getSelectedRuntimePolicy()); setConsent(false) }
+    const refresh = () => setRuntimePolicy(getSelectedRuntimePolicy())
     window.addEventListener("storage", refresh)
     return () => window.removeEventListener("storage", refresh)
   }, [])
@@ -36,20 +38,20 @@ export function AntigravityCoding({
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const policy = getSelectedRuntimePolicy()
-    if (!canSend || policy === "local-only" || !consent || busy || !prompt.trim()) return
+    if (!canRun || busy || !prompt.trim()) return
+    if (policy === "local-only" && (mode === "propose" || model.startsWith("gemini-"))) return
     if (mode === "propose" && (!active || !task)) return
     setBusy(true)
     setError("")
     setResult(null)
     setApplied([])
-    setConsent(false)
     try {
       const selection = mode === "propose" && task
         ? { task_id: task.task_id, files: list(files), new_files: list(newFiles) }
         : {}
       const response = await api<TextResult | CodeResult>(`/api/coding/antigravity/${mode}`, {
         method: "POST",
-        body: JSON.stringify({ prompt, model, consent_send_to_google: true, runtime_policy: policy, ...selection }),
+        body: JSON.stringify({ prompt, model, runtime_policy: policy, ...selection }),
       })
       setResult(response)
     } catch (err) {
@@ -87,46 +89,50 @@ export function AntigravityCoding({
     <details className="card" style={{ marginBottom: 16 }}>
       <summary><strong>Gemini 4 Neon / Antigravity</strong></summary>
       <p className="lede">{localOnly ? "Your runtime policy stays on this PC." : status?.detail || "Checking the local Antigravity bridge."}</p>
-      <p>Runs on your existing Antigravity account. Nothing is sent to Google until you approve the contents for this request. Do not include passwords, tokens, or private case data.</p>
+      <p>Auto uses the active runtime policy. If it selects Neon, only the entered text and explicitly selected files go to Google Antigravity. Do not include credentials or private case data. No separate paid API is used.</p>
       <form className="coding-form" onSubmit={(event) => void submit(event)}>
         <label>
           Model{" "}
           <select value={model} disabled={busy} onChange={(event) => setModel(event.target.value)}>
-            {(status?.models || [model]).map((id) => <option value={id} key={id}>{id}</option>)}
+            <option value="auto">Auto (use the best available route)</option>
+            {mode === "generate" && <option value="local" disabled={!localReady}>Loaded local model</option>}
+            {(status?.models || []).map((id) => <option value={id} key={id} disabled={!cloudReady}>{id}</option>)}
           </select>
         </label>
         <label>
           Task type{" "}
-          <select value={mode} disabled={busy} onChange={(event) => { setMode(event.target.value === "propose" ? "propose" : "generate"); setConsent(false) }}>
+          <select value={mode} disabled={busy} onChange={(event) => {
+            const nextMode = event.target.value === "propose" ? "propose" : "generate"
+            setMode(nextMode)
+            if (nextMode === "propose" && model === "local") setModel("auto")
+          }}>
             <option value="generate">Use only the text I enter</option>
-            <option value="propose" disabled={!active}>Propose changes to selected worktree files</option>
+            <option value="propose" disabled={!active || !cloudReady}>Propose changes to selected worktree files</option>
           </select>
         </label>
         {!active && <p className="lede">Open an active isolated coding task to select files for an edit proposal.</p>}
         <label>
           Instructions and context
-          <textarea value={prompt} maxLength={128000} rows={5} disabled={busy} onChange={(event) => { setPrompt(event.target.value); setConsent(false) }} />
+          <textarea value={prompt} maxLength={128000} rows={5} disabled={busy} onChange={(event) => setPrompt(event.target.value)} />
         </label>
         {mode === "propose" && (
           <>
             <label>
               Existing file paths to share (one per line)
-              <textarea value={files} rows={3} disabled={busy} placeholder="src/example.py" onChange={(event) => { setFiles(event.target.value); setConsent(false) }} />
+              <textarea value={files} rows={3} disabled={busy} placeholder="src/example.py" onChange={(event) => setFiles(event.target.value)} />
             </label>
             <label>
               Optional new file paths (one per line)
-              <textarea value={newFiles} rows={2} disabled={busy} placeholder="tests/test_example.py" onChange={(event) => { setNewFiles(event.target.value); setConsent(false) }} />
+              <textarea value={newFiles} rows={2} disabled={busy} placeholder="tests/test_example.py" onChange={(event) => setNewFiles(event.target.value)} />
             </label>
           </>
         )}
-        <label>
-          <input type="checkbox" checked={consent} disabled={busy || !canSend} onChange={(event) => setConsent(event.target.checked)} />{" "}
-          Send these instructions{mode === "propose" ? " and selected file contents" : ""} to Google Antigravity.
-        </label>
-        <button className="btn" type="submit" disabled={!canSend || !consent || busy || !prompt.trim()}>{busy ? "Working…" : "Run Neon"}</button>
+        <button className="btn" type="submit" disabled={!canRun || busy || !prompt.trim()}>
+          {busy ? "Working…" : "Run coding model"}
+        </button>
       </form>
       {error && <p className="coding-banner bad" role="alert">{error}</p>}
-      {result && <p><strong>{result.model}</strong></p>}
+      {result && <p><strong>{result.model}</strong>{"fallback" in result && result.fallback ? " (local fallback)" : ""}</p>}
       {result && "response" in result && <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{result.response}</pre>}
       {result && "edits" in result && (
         <>
