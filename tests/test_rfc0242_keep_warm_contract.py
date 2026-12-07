@@ -482,7 +482,7 @@ async def test_a_real_parked_task_resumes_after_unload_only_through_an_owner_app
 
 def test_static_scan_every_owner_task_entry_point_touches_before_it_reaches_the_agent():
     """Every AGENT.create_task / continue_task / confirm_task caller either lifts the Unload hold first (an owner
-    act) or is on the explicit allowlist (background starters, automatic timeouts, guest approvals)."""
+    act) or is a guarded scheduler mission or on the explicit allowlist (background starters, timeouts, guest approvals)."""
     import ast
 
     from tests.test_keep_warm_idle_unload import _outermost_functions, _python_files
@@ -509,12 +509,24 @@ def test_static_scan_every_owner_task_entry_point_touches_before_it_reaches_the_
                 continue
             if (name, None) in background or (name, fn.name) in background:
                 continue
-            owners.append(f"{name}:{fn.name}")
+            # This isolated scheduler process must honor the owner's published hold,
+            # never lift it. Every other non-background entry is still an owner act.
+            scheduler_worker = name == "agent/development_worker.py" and fn.name == "execute"
+            if scheduler_worker:
+                assert not any(isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+                               and c.func.attr in lifts and isinstance(c.func.value, ast.Name)
+                               and c.func.value.id == "IDLE_UNLOAD" for c in ast.walk(fn))
+            else:
+                owners.append(f"{name}:{fn.name}")
             # Each call site must be dominated by a lift: an ``IDLE_UNLOAD.touch()`` / ``explicit_load()`` statement
             # earlier in the same block or in an enclosing block (so every branch, e.g. a retry path, has its own).
             parents = {child: node for node in ast.walk(fn) for child in ast.iter_child_nodes(node)}
 
             def is_lift(stmt) -> bool:
+                if scheduler_worker:
+                    return (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
+                            and isinstance(stmt.value.func, ast.Attribute) and stmt.value.func.attr == "policy"
+                            and isinstance(stmt.value.func.value, ast.Name) and stmt.value.func.value.id == "coder")
                 return (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
                         and isinstance(stmt.value.func, ast.Attribute) and stmt.value.func.attr in lifts
                         and isinstance(stmt.value.func.value, ast.Name) and stmt.value.func.value.id == "IDLE_UNLOAD")

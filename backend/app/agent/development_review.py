@@ -19,6 +19,8 @@ from typing import Any
 
 import httpx
 
+from ..inference.keep_alive import DeniedModelError, ollama_request
+
 from .worktrees import run_git
 
 MAX_REVIEW_DIFF = 120_000
@@ -100,13 +102,20 @@ def review_prompt(*, ticket: str, north_star: str, diff: str, evidence: dict[str
     )
 
 
-async def model_review(*, ollama_url: str, model: str, prompt: str, keep_alive: str, timeout: float = 900) -> dict[str, Any]:
-    body = {"model": model, "stream": False, "think": False, "format": "json", "keep_alive": keep_alive,
+async def model_review(*, ollama_url: str, model: str, prompt: str, timeout: float = 900) -> dict[str, Any]:
+    body = {"model": model, "stream": False, "think": False, "format": "json",
             "options": {"temperature": 0, "num_ctx": 32768},
             "messages": [{"role": "user", "content": prompt}]}
+    from .development_scheduler import models_held_unloaded
+
+    if models_held_unloaded():
+        raise ReviewError("The owner unloaded the models; review will not reload them")
     try:
         async with httpx.AsyncClient(base_url=ollama_url.rstrip("/"), timeout=timeout) as client:
-            response = await client.post("/api/chat", json=body)
+            url = httpx.URL(ollama_url)
+            response = await ollama_request(client, url.host, url.port or 80, "/api/chat", model, body)
+    except DeniedModelError as exc:
+        raise ReviewError(str(exc)) from exc
     except httpx.HTTPError as exc:
         raise ReviewError(f"Independent review could not reach Ollama ({type(exc).__name__})") from exc
     if response.is_error:
@@ -128,7 +137,7 @@ async def model_review(*, ollama_url: str, model: str, prompt: str, keep_alive: 
 
 
 async def review_candidate(*, worktree: str, base_sha: str, head_sha: str, ticket: str, north_star: str,
-                           evidence: dict[str, Any], ollama_url: str, model: str, keep_alive: str) -> dict[str, Any]:
+                           evidence: dict[str, Any], ollama_url: str, model: str) -> dict[str, Any]:
     """Return a review record bound to ``head_sha``. Raises ReviewError when review cannot run."""
     import asyncio
 
@@ -138,7 +147,7 @@ async def review_candidate(*, worktree: str, base_sha: str, head_sha: str, ticke
         findings.append({"severity": "blocker", "file": "", "issue": f"Diff is {len(diff)} characters; split it into a focused change under {MAX_REVIEW_DIFF}"})
     verdict = {"approved": False, "findings": [], "north_star": ""}
     if not any(f["severity"] == "blocker" for f in findings):
-        verdict = await model_review(ollama_url=ollama_url, model=model, keep_alive=keep_alive,
+        verdict = await model_review(ollama_url=ollama_url, model=model,
                                      prompt=review_prompt(ticket=ticket, north_star=north_star, diff=diff, evidence=evidence, findings=findings))
     all_findings = findings + verdict["findings"]
     approved = verdict["approved"] and not any(f["severity"] == "blocker" for f in all_findings)

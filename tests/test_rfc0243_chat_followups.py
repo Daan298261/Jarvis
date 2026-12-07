@@ -107,11 +107,15 @@ async def test_current_turn_stream_does_not_replay_original_reply(jarvis_env):
     current = bus.stream(task_id, current_turn=True)
     first = await current.__anext__()
     await current.aclose()
-    assert "New answer" in first and "Original answer" not in first
+    current_event = json.loads(first["data"])
+    assert current_event["kind"] == "front_response_completed"
+    assert json.loads(current_event["detail"]) == {"text": "New answer"}
     history = bus.stream(task_id)
     original = await history.__anext__()
     await history.aclose()
-    assert "Original answer" in original
+    original_event = json.loads(original["data"])
+    assert original_event["kind"] == "front_response_completed"
+    assert json.loads(original_event["detail"]) == {"text": "Original answer"}
 
 
 @pytest.mark.asyncio

@@ -8,6 +8,7 @@ from sqlalchemy import select
 from ..config import AppSettings, load_settings
 from ..db.models import CodingUsageSample
 from ..db.session import SessionLocal
+from .antigravity import AUTO_MODEL, LOCAL_MODEL, NEON_MODELS, AntigravityError, antigravity_status, choose_neon_model
 from .catalog import probe_cursor_models
 
 LOCAL_SUCCESS_KEEP_THRESHOLD = 0.80
@@ -190,6 +191,39 @@ async def recommend_worker(prompt: str, task_class: str, settings: AppSettings |
     return recommend_from_history(prompt, task_class, history, settings)
 
 
+async def resolve_coding_route(
+    prompt: str, task_class: str, model: str, runtime_policy: str, settings: AppSettings | None = None,
+) -> WorkerRecommendation:
+    """Preview the owner coding workbench's nonpaid route without running a model."""
+    cfg = settings or load_settings()
+    info = antigravity_status(cfg)
+    local_ready = bool(info["local_available"])
+    neon_ready = bool(info["available"]) and runtime_policy != "local-only"
+    complexity = estimate_complexity(prompt, task_class)
+    if model not in {*NEON_MODELS, AUTO_MODEL, LOCAL_MODEL}:
+        raise AntigravityError(400, "Select Auto, the loaded local model, or a supported Neon model.")
+    if model in NEON_MODELS:
+        if not neon_ready:
+            raise AntigravityError(503, "The selected Neon provider is currently blocked or not configured.")
+        return WorkerRecommendation("antigravity", model, "subscription", complexity,
+                                    "You selected Neon manually.", False, "", {})
+    if model == LOCAL_MODEL:
+        if not local_ready:
+            raise AntigravityError(503, "No local coding model is loaded on this computer.")
+        return WorkerRecommendation("local", LOCAL_MODEL, "local", complexity,
+                                    "You selected the loaded local model.", False, "", {})
+    if neon_ready and (not local_ready or runtime_policy == "best-result"):
+        return WorkerRecommendation("antigravity", choose_neon_model(prompt, runtime_policy),
+                                    "subscription", complexity, "Automatic subscription route.",
+                                    False, LOCAL_MODEL if local_ready else "", {})
+    if local_ready:
+        return WorkerRecommendation("local", LOCAL_MODEL, "local", complexity,
+                                    "A loaded local model is preferred under this policy.",
+                                    False, "antigravity" if neon_ready else "", {})
+    return WorkerRecommendation("unavailable", "", "unavailable", complexity,
+                                "No permitted and usable coding model is loaded.", False, "", {})
+
+
 async def recommendation_prompt_block(prompt: str, task_class: str) -> str:
     rec = await recommend_worker(prompt, task_class)
     probe = probe_cursor_models()
@@ -205,7 +239,12 @@ async def recommendation_prompt_block(prompt: str, task_class: str) -> str:
 def workers_snapshot(settings: AppSettings | None = None) -> list[dict[str, Any]]:
     probe = probe_cursor_models(settings)
     cursor_status = probe.get("status") or "not_connected"
+    neon = antigravity_status(settings or load_settings())
     return [
+        {
+            "id": "antigravity", "name": "Gemini 4 Neon (Antigravity)",
+            "available": neon["available"], "status": neon["status"], "detail": neon["detail"],
+        },
         {
             "id": "deterministic",
             "name": "Deterministic tools",

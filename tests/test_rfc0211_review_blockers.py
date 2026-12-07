@@ -195,6 +195,7 @@ async def test_manual_launch_delivery_does_not_publish_without_away_mode(sched, 
 async def test_tick_halts_running_mission_after_manual_unload_and_republishes_policy(sched, tmp_path, monkeypatch):
     import os
     from app.agent import proactivity
+    from app.inference import keep_alive
     seed(sched)
     state = sched.state()
     state["config"]["enabled"] = False
@@ -207,7 +208,7 @@ async def test_tick_halts_running_mission_after_manual_unload_and_republishes_po
     sched.save(state)
     (tmp_path / "run1").mkdir()
     monkeypatch.setattr(proactivity, "get_away_mode", lambda: type("A", (), {"enabled": False})())
-    monkeypatch.setattr(ds, "ollama_keep_alive", lambda: "-1")
+    monkeypatch.setattr(keep_alive, "ollama_keep_alive", lambda: "-1")
     monkeypatch.setattr(ds, "models_held_unloaded", lambda: False)
     stopped = []
     monkeypatch.setattr(sched, "owned_process", lambda run: object())  # the worker is alive

@@ -182,6 +182,7 @@ diff --git a/.github/workflows/pr-tests.yml b/.github/workflows/pr-tests.yml
 @pytest.mark.asyncio
 async def test_model_review_requires_a_strict_verdict(monkeypatch):
     seen = {}
+    monkeypatch.setattr(ds, "models_held_unloaded", lambda: False)
 
     def answer(content):
         def handler(request):
@@ -195,14 +196,23 @@ async def test_model_review_requires_a_strict_verdict(monkeypatch):
         return lambda **kw: real(transport=httpx.MockTransport(answer(content)), **kw)
 
     monkeypatch.setattr(review.httpx, "AsyncClient", client(json.dumps({"approved": True, "findings": [], "north_star": "Polished"})))
-    verdict = await review.model_review(ollama_url="http://127.0.0.1:11434", model="m", prompt="p", keep_alive="300s")
+    verdict = await review.model_review(ollama_url="http://127.0.0.1:11434", model="m", prompt="p")
     assert verdict["approved"] and seen["keep_alive"] == "300s" and seen["format"] == "json"
+    seen.clear()
+    with pytest.raises(review.ReviewError, match="not an ANZU model"):
+        await review.model_review(ollama_url="http://127.0.0.1:11434", model="bgm-ingest-9b:latest", prompt="p")
+    assert not seen
+    monkeypatch.setattr(ds, "models_held_unloaded", lambda: True)
+    with pytest.raises(review.ReviewError, match="unloaded"):
+        await review.model_review(ollama_url="http://127.0.0.1:11434", model="m", prompt="p")
+    assert not seen
+    monkeypatch.setattr(ds, "models_held_unloaded", lambda: False)
     monkeypatch.setattr(review.httpx, "AsyncClient", client("I think it is fine"))
     with pytest.raises(review.ReviewError, match="unreadable"):
-        await review.model_review(ollama_url="http://127.0.0.1:11434", model="m", prompt="p", keep_alive="300s")
+        await review.model_review(ollama_url="http://127.0.0.1:11434", model="m", prompt="p")
     monkeypatch.setattr(review.httpx, "AsyncClient", client(json.dumps({"approved": "yes"})))
     with pytest.raises(review.ReviewError, match="schema"):
-        await review.model_review(ollama_url="http://127.0.0.1:11434", model="m", prompt="p", keep_alive="300s")
+        await review.model_review(ollama_url="http://127.0.0.1:11434", model="m", prompt="p")
 
 
 # ----------------------------------------------------------------------------- away intent
