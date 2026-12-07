@@ -392,19 +392,22 @@ async def test_launch_keeps_owner_model_and_uses_trusted_code(scheduler, tmp_pat
     def popen(command, **kwargs):
         captured.update(command=command, **kwargs)
         return SimpleNamespace(pid=99999)
-    monkeypatch.setattr(ds.subprocess, "Popen", popen)
     monkeypatch.setattr(ds.review, "north_star_at", lambda repo, sha: ("North Star text", "b" * 40))
     await scheduler.import_drive("ticket", "RFC fix", "Implement one fix")
     i = scheduler.public()["items"][0]
     await scheduler.select(i["id"], i["revision"], True)
-    state = await scheduler.launch()
+    with monkeypatch.context() as launch_patch:
+        launch_patch.setattr(ds.subprocess, "Popen", popen)
+        state = await scheduler.launch()
     run = state["runs"][0]
     mission = ds.read_json(ds.root() / run["id"] / "mission.json")
     # The mission pins the North Star revision and uses the shared keep-alive helper.
     assert mission["north_star_blob"] == "b" * 40
     # keep_alive is not frozen into mission.json; the live policy file carries it.
     assert "keep_alive" not in mission
-    assert ds.read_json(ds.root() / run["id"] / ds.MODEL_POLICY)["keep_alive"] == ds.ollama_keep_alive()
+    from app.inference.keep_alive import ollama_keep_alive
+
+    assert ds.read_json(ds.root() / run["id"] / ds.MODEL_POLICY)["keep_alive"] == ollama_keep_alive()
     assert state["deliveries"][0]["stage"] == "implementing" and state["deliveries"][0]["id"] == run["delivery_id"]
     control = ds.root() / run["id"]
     saved = ds.read_json(control / "data/settings.json")
