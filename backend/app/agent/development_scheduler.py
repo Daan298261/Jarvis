@@ -104,22 +104,10 @@ def with_defaults(state):
 
 
 def models_held_unloaded() -> bool:
-    """The owner's manual unload guard (#690): background work must not load models.
+    """The owner's manual unload guard: background work must not load models."""
+    from ..inference.idle_unload import warm_blocked
 
-    Same bridge as ``model_launch.idle_keep_alive``: builds without the #690 guard have
-    no manual-unload flag, so nothing is held.
-    """
-    try:
-        from ..inference.idle_unload import warm_blocked
-    except ImportError:
-        return False
     return warm_blocked()
-
-
-def ollama_keep_alive() -> str:
-    """Every scheduler/worker Ollama request uses the shared idle keep-alive helper."""
-    from ..inference.model_launch import idle_keep_alive
-    return idle_keep_alive()
 
 
 MODEL_POLICY = "model_policy.json"
@@ -132,6 +120,8 @@ def model_policy() -> dict[str, Any]:
     resolve keep_alive or the manual-unload guard themselves: the scheduler publishes both
     here on launch and on every tick.
     """
+    from ..inference.keep_alive import ollama_keep_alive
+
     return {"keep_alive": ollama_keep_alive(), "held": models_held_unloaded(), "updated_at": time.time()}
 
 
@@ -830,7 +820,7 @@ class DevelopmentScheduler:
         north_star, blob = await asyncio.to_thread(review.north_star_at, d["worktree"], d["base_sha"])
         record = await review.review_candidate(worktree=d["worktree"], base_sha=d["base_sha"], head_sha=head, ticket=ticket,
                                                north_star=north_star, evidence=d["tests"], ollama_url=config.ollama_url,
-                                               model=config.review_model or config.coder_model, keep_alive=ollama_keep_alive())
+                                               model=config.review_model or config.coder_model)
         record["north_star_blob"] = blob
         record["at"] = time.time()
         if record["approved"]:

@@ -232,6 +232,7 @@ async def test_native_ollama_uses_real_tool_protocol_and_thinking_flag():
     try:
         result = await provider.chat([ChatMessage("user", "Read file")], tools=[{"type": "function", "function": {"name": "filesystem", "parameters": {"type": "object"}}}], thinking=True, max_tokens=256)
         assert captured[0]["think"] is False
+        assert captured[0]["keep_alive"] == "300s"
         assert captured[0]["options"]["num_predict"] == 256
         assert result.tool_calls[0]["id"]
         assert json.loads(result.tool_calls[0]["function"]["arguments"])["path"] == "test.py"
@@ -250,8 +251,8 @@ def test_native_ollama_translates_images_and_tool_results():
     assert body["messages"][0]["images"] == ["abcd"]
     assert body["messages"][1]["tool_calls"][0]["function"]["arguments"] == {"action": "screenshot"}
     assert body["messages"][2]["tool_name"] == "desktop"
-    # Every mission request carries the shared idle keep-alive; nothing pins the model resident.
-    assert body["keep_alive"] == "300s"
+    # Residency is attached only at the shared Ollama transport boundary.
+    assert "keep_alive" not in body
 
 
 @pytest.mark.parametrize("helper_value", ["300s", "-1"])
@@ -259,21 +260,31 @@ def test_mission_requests_follow_the_owners_live_keep_alive_across_the_process_b
     # CoS ruling: "300s" with Keep warm off, "-1" with it on, always via the shared helper,
     # resolved in the owner's process (the worker only has a frozen settings copy).
     from app.agent import development_scheduler as ds
-    from app.inference import model_launch
+    from app.inference import keep_alive
     control = tmp_path / "control"
     control.mkdir()
-    monkeypatch.setattr(model_launch, "idle_keep_alive", lambda: helper_value)
+    monkeypatch.setattr(keep_alive, "ollama_keep_alive", lambda: helper_value)
     monkeypatch.setattr(ds, "models_held_unloaded", lambda: False)
     ds.publish_model_policy(control)
     # The worker runs in its own interpreter with JARVIS_ROOT=control and reads the policy file.
     code = (
-        "import json, sys\n"
+        "import asyncio, json, sys, httpx\n"
         "from pathlib import Path\n"
         "from app.agent.development_worker import NativeOllamaProvider\n"
         "from app.providers.base import ChatMessage\n"
-        "p = NativeOllamaProvider.__new__(NativeOllamaProvider)\n"
-        "p.model, p.context_size, p.policy_path = 'coder', 16384, Path(sys.argv[1]) / 'model_policy.json'\n"
-        "print(json.dumps(p.arguments([ChatMessage('user', 'hi')])['keep_alive']))\n"
+        "def record(request):\n"
+        "    print(json.dumps(json.loads(request.content)['keep_alive']))\n"
+        "    return httpx.Response(200, json={'message': {'content': 'ok'}})\n"
+        "async def go():\n"
+        "    url = 'http://127.0.0.1:11434'\n"
+        "    p = NativeOllamaProvider(url, 'coder', policy_path=Path(sys.argv[1]) / 'model_policy.json')\n"
+        "    await p.native.aclose()\n"
+        "    p.native = httpx.AsyncClient(base_url=url, transport=httpx.MockTransport(record))\n"
+        "    try:\n"
+        "        await p.chat([ChatMessage('user', 'hi')])\n"
+        "    finally:\n"
+        "        await p.close()\n"
+        "asyncio.run(go())\n"
     )
     import subprocess, sys
     env = dict(os.environ, JARVIS_ROOT=str(control), PYTHONPATH=str(Path(__file__).resolve().parents[1] / "backend"), JARVIS_SKIP_MODEL="1")
@@ -284,21 +295,43 @@ def test_mission_requests_follow_the_owners_live_keep_alive_across_the_process_b
     assert worker_keep_alive() == helper_value
     # The owner toggles Keep warm mid-mission; the scheduler republishes on its next tick.
     flipped = "-1" if helper_value == "300s" else "300s"
-    monkeypatch.setattr(model_launch, "idle_keep_alive", lambda: flipped)
+    monkeypatch.setattr(keep_alive, "ollama_keep_alive", lambda: flipped)
     ds.publish_model_policy(control)
     assert worker_keep_alive() == flipped
 
 
-def test_worker_refuses_to_call_ollama_when_the_owner_unloaded_or_policy_is_missing(tmp_path):
+@pytest.mark.asyncio
+async def test_worker_refuses_to_call_ollama_when_the_owner_unloaded_or_policy_is_missing(tmp_path):
     from app.agent.development_worker import NativeOllamaProvider
-    provider = NativeOllamaProvider.__new__(NativeOllamaProvider)
-    provider.model, provider.context_size = "coder", 16384
-    provider.policy_path = policy_file("300s", held=True)
-    with pytest.raises(RuntimeError, match="unloaded"):
-        provider.arguments([ChatMessage("user", "hi")])
-    provider.policy_path = tmp_path / "missing.json"
-    with pytest.raises(RuntimeError, match="missing"):
-        provider.arguments([ChatMessage("user", "hi")])
+    from app.inference.keep_alive import DeniedModelError
+
+    url = "http://127.0.0.1:11434"
+    provider = NativeOllamaProvider(url, "coder", policy_path=policy_file("300s", held=True))
+    await provider.native.aclose()
+
+    def unexpected_request(request):
+        pytest.fail(f"A blocked mission contacted {request.url}")
+
+    provider.native = httpx.AsyncClient(base_url=url, transport=httpx.MockTransport(unexpected_request))
+    messages = [ChatMessage("user", "hi")]
+    try:
+        with pytest.raises(RuntimeError, match="unloaded"):
+            await provider.chat(messages)
+        with pytest.raises(RuntimeError, match="unloaded"):
+            async for _ in provider.chat_stream(messages):
+                pass
+        provider.policy_path = tmp_path / "missing.json"
+        with pytest.raises(RuntimeError, match="missing"):
+            await provider.chat(messages)
+        provider.policy_path = policy_file("300s")
+        provider.model = "bgm-ingest-9b:latest"
+        with pytest.raises(DeniedModelError, match="not an ANZU model"):
+            await provider.chat(messages)
+        with pytest.raises(DeniedModelError, match="not an ANZU model"):
+            async for _ in provider.chat_stream(messages):
+                pass
+    finally:
+        await provider.close()
 
 
 def test_rfc0211_code_has_no_raw_keep_alive_values():
@@ -306,7 +339,7 @@ def test_rfc0211_code_has_no_raw_keep_alive_values():
     root = pathlib.Path(__file__).resolve().parents[1] / "backend" / "app"
     files = [*root.glob("agent/development_*.py"), root / "api" / "self_dev.py", root / "tools" / "self_development.py"]
     raw = re.compile(r"keep_alive[\"']?\s*[:=]\s*[\"'](?:-1|\d+[smh]?|server)[\"']")
-    offenders = [f"{f.name}: {m.group(0)}" for f in files for m in raw.finditer(f.read_text())]
+    offenders = [f"{f.name}: {m.group(0)}" for f in files for m in raw.finditer(f.read_text(encoding='utf-8'))]
     assert offenders == []
 
 

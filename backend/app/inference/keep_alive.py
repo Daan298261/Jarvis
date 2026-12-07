@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 from typing import Any
 from urllib.parse import urlparse
@@ -245,7 +246,8 @@ class DeniedModelError(ValueError):
 
 
 def ollama_body(model: str, body: dict[str, Any] | None = None, *, release: bool = False,
-                settings: AppSettings | None = None, port: int = 11434) -> dict[str, Any]:
+                settings: AppSettings | None = None, port: int = 11434,
+                scheduler_policy: str | None = None) -> dict[str, Any]:
     """The one place an Ollama request body gets its ``keep_alive``.
 
     ``"300s"`` (idle window) with Keep warm off, ``"-1"`` with it on, ``0`` for an explicit
@@ -257,15 +259,29 @@ def ollama_body(model: str, body: dict[str, Any] | None = None, *, release: bool
     if release:
         note_anzu_keep_alive(port, model, 0)
         return {**(body or {}), "model": model, "keep_alive": 0}
-    return {**(body or {}), "model": model, "keep_alive": ollama_keep_alive_for(model, port, settings)}
+    if scheduler_policy is None:
+        value = ollama_keep_alive_for(model, port, settings)
+    else:
+        # The isolated development worker receives only the owner's resolved idle policy,
+        # not writable access to the owner's settings.
+        if scheduler_policy != OLLAMA_PINNED_KEEP_ALIVE and not re.fullmatch(r"[1-9][0-9]*s", scheduler_policy):
+            raise ValueError("Invalid scheduler model residency policy")
+        value = OLLAMA_PINNED_KEEP_ALIVE if owner_pinned(model, port=port) else scheduler_policy
+    return {**(body or {}), "model": model, "keep_alive": value}
 
 
 async def ollama_request(client: httpx.AsyncClient, host: str, port: int, path: str, model: str,
                          body: dict[str, Any] | None = None, *, release: bool = False,
-                         settings: AppSettings | None = None) -> httpx.Response:
+                         settings: AppSettings | None = None, scheduler_policy: str | None = None,
+                         stream: bool = False) -> httpx.Response:
     """POST a native Ollama generate or chat request with the policy keep_alive (the only sender)."""
     address = f"[{host}]" if ":" in host and not host.startswith("[") else host
-    return await client.post(f"http://{address}:{int(port)}{path}", json=ollama_body(model, body, release=release, settings=settings, port=port))
+    url = f"http://{address}:{int(port)}{path}"
+    payload = ollama_body(model, body, release=release, settings=settings, port=port,
+                          scheduler_policy=scheduler_policy)
+    if stream:
+        return await client.send(client.build_request("POST", url, json=payload), stream=True)
+    return await client.post(url, json=payload)
 
 
 async def touch_ollama_if_resident(base_url: str, model: str, api_key: str = "",
