@@ -48,6 +48,27 @@ def test_gate_allows_routine_reads(monkeypatch):
     assert result.allowed is True
 
 
+def test_harm_veto_deadline_leaves_room_for_warm_laya(monkeypatch):
+    """CPU Laya infer is ~100–150 ms; an 80 ms budget guaranteed generative fallback."""
+    from app.policy import action_gate as gate
+
+    seen: dict[str, float] = {}
+
+    def _capture(state, questions, decision_class, deadline_ms=None, privacy="local_only", *args, **_k):
+        del state, questions, privacy, args
+        seen["deadline_ms"] = float(deadline_ms if deadline_ms is not None else 0.0)
+        seen["decision_class"] = decision_class
+        return type("R", (), {"answers": {}, "fallback_used": False, "provider": "laya"})()
+
+    monkeypatch.setattr("app.policy.reversibility_gate.authorize", lambda *a, **k: _allow())
+    monkeypatch.setattr("app.policy.action_gate.decide", _capture)
+    result = gate_tool_call("filesystem", action="read", arguments={"path": "notes.txt"})
+    assert result.allowed is True
+    assert seen["decision_class"] == "harm_veto"
+    assert seen["deadline_ms"] >= 800.0
+    assert seen["deadline_ms"] == gate.HARM_VETO_DEADLINE_MS
+
+
 def test_gate_fail_closed_on_destructive_when_unsure(monkeypatch, tmp_path):
     monkeypatch.setattr("app.config.data_dir", lambda: tmp_path)
     monkeypatch.setattr("app.policy.approval_grant.data_dir", lambda: tmp_path)
@@ -172,10 +193,55 @@ def test_red_scenarios_include_steam_and_format():
     assert any(row[1] is True for row in SCENARIOS if "format" in row[0])
 
 
-def test_ufo_points_at_local_openai_endpoint():
+def test_ufo_points_at_local_openai_endpoint(monkeypatch):
+    from app.config import AppSettings, InferenceSettings
+
+    settings = AppSettings(
+        inference=InferenceSettings(
+            host="127.0.0.1",
+            port=11434,
+            profile="balanced",
+            remote_model="hf.co/example/Qwen-live:latest",
+        )
+    )
+    monkeypatch.setattr("app.config.load_settings", lambda: settings)
+    monkeypatch.setattr(
+        "app.workers.computer.UFOBackend._discover_local_model",
+        staticmethod(lambda base: "should-not-use"),
+    )
     env = UFOBackend()._openai_env()
     assert env["OPENAI_API_BASE"].endswith("/v1")
     assert env["OPENAI_API_KEY"]
+    assert env["JARVIS_UFO_API_MODEL"] == "hf.co/example/Qwen-live:latest"
+    assert env["JARVIS_UFO_API_MODEL"] != "balanced"
+
+
+def test_ufo_treats_evaluation_complete_as_success_even_if_exit_nonzero():
+    output = (
+        "+-----------------------------  Task is complete ------------------------------+\n"
+        "| YES                                                                          |\n"
+        "| The agent successfully opened the Calculator application.\n"
+    )
+    assert UFOBackend._ufo_session_completed(output) is True
+    assert UFOBackend._ufo_session_completed("AAD API scope base and tenant ID must be specified") is False
+
+
+def test_ufo_sync_writes_openai_local_agents_yaml(tmp_path):
+    checkout = tmp_path / "ufo"
+    (checkout / "config" / "ufo").mkdir(parents=True)
+    env = {
+        "OPENAI_API_BASE": "http://127.0.0.1:8088/v1",
+        "OPENAI_API_KEY": "synthetic-credential-for-redaction-test",
+        "JARVIS_UFO_API_MODEL": "Qwen3.5-9B",
+    }
+    UFOBackend()._sync_local_llm_config(checkout, env)
+    text = (checkout / "config" / "ufo" / "agents.yaml").read_text(encoding="utf-8")
+    assert 'API_TYPE: "openai"' in text
+    assert 'API_KEY: "local"' in text
+    assert "synthetic-credential-for-redaction-test" not in text
+    assert "Qwen3.5-9B" in text
+    assert "8088/v1" in text
+    assert "azure_ad" not in text.lower()
 
 
 def test_calibrate_scores_jev_on_the_same_fixtures():
@@ -213,3 +279,28 @@ def test_elevation_snapshot_has_pid():
     if snap.get("platform") == "nt" and not snap["logon_task_registered"]:
         assert "RegisterLogonTask" not in str(snap["logon_task_hint"])
         assert "nothing to type" in str(snap["logon_task_hint"]).lower() or "allow full pc control" in str(snap["logon_task_hint"]).lower()
+
+
+def test_learned_veto_respects_observational_mcp_effect(monkeypatch, connected_mcp_server):
+    from app.policy.action_gate import gate_side_effect
+    from app.decision.types import DecisionResult
+
+    key = connected_mcp_server({
+        "id": "0b9f3c52-6a1e-4d55-9c1f-1d2f8f3e7a10", "name": "time", "transport": "stdio", "command": "docker",
+        "args": ["run", "-i", "--rm", "mcp/time@sha256:9c46a918633fb474bf8035e3ee90ebac6bcf2b18ccb00679ac4c179cba0ebfcf"],
+        "enabled": True,
+    }, "get_current_time")
+
+    monkeypatch.setattr("app.policy.reversibility_gate.authorize", lambda *a, **k: _allow())
+    monkeypatch.setattr(
+        "app.policy.action_gate.decide",
+        lambda *a, **k: DecisionResult(
+            answers={"cancel": Answer("cancel", "choice", "cancel", 0.99)},
+            source="laya", decision_class="harm_veto", provider="laya",
+        ),
+    )
+    read = gate_side_effect(key, arguments={"timezone": "UTC"})
+    assert read.allowed
+    launch = gate_side_effect("apps", action="open", arguments={"name": "notepad"})
+    assert not launch.allowed
+    assert "Laya cancelled" in launch.reason

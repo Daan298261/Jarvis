@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import os
+import asyncio
 import platform
 from typing import Any, Literal
 
-from ..config import load_settings
+from ..config import live_allowed_directories, load_settings
 from ..inference.manager import MANAGER
 from ..tts.engines import engine_availability, legacy_system_tts_available
 from ..workers.voice import voice_status
@@ -32,8 +33,10 @@ async def run_self_check() -> dict[str, Any]:
     settings = load_settings()
     skip_model = os.environ.get("JARVIS_SKIP_MODEL", "").strip() in {"1", "true", "yes"}
     model = await MANAGER.snapshot(settings)
-    engines = engine_availability()
-    voice = voice_status()
+    # Optional voice adapters perform network/filesystem probes. These must not
+    # hold the API event loop while context preparation queues its spoken cue.
+    engines = await asyncio.to_thread(engine_availability)
+    voice = await asyncio.to_thread(voice_status)
 
     if model.get("loaded"):
         model_item = _item("inference", "Local inference", "ready", model.get("active_model") or "Model online")
@@ -91,7 +94,11 @@ async def run_self_check() -> dict[str, Any]:
 
     from ..config import is_ephemeral_workspace_path, sanitize_allowed_directories
 
-    durable = [path for path in (settings.allowed_directories or []) if not is_ephemeral_workspace_path(path)]
+    durable = [
+        path
+        for path in live_allowed_directories(settings.allowed_directories)
+        if not is_ephemeral_workspace_path(path)
+    ]
     if durable:
         workspace_item = _item(
             "workspace",

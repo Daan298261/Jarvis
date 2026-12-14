@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import time
+import zipfile
 from urllib.parse import urlsplit
 
 REPO = Path(__file__).resolve().parents[1]
@@ -222,6 +224,20 @@ def bundle_orb(env: dict[str, str], progress) -> None:
         raise RuntimeError("Apex orb assets were not produced; companion APK would lack presence UI")
 
 
+def verify_apk_native_runtimes(apk: Path) -> None:
+    """Fail release builds that compile voice code but omit it from the APK."""
+    with zipfile.ZipFile(apk) as archive:
+        names = {item.filename for item in archive.infolist() if item.file_size > 0}
+    required = {
+        f"lib/{abi}/lib{runtime}.so"
+        for abi in ("arm64-v8a", "x86_64")
+        for runtime in ("jarvis_llama", "jarvis_whisper", "jarvis_voice_tts", "onnxruntime")
+    }
+    missing = sorted(required - names)
+    if missing:
+        raise RuntimeError("APK is missing native runtimes: " + ", ".join(missing))
+
+
 def build(
     endpoint: str | None = None,
     progress=lambda message: print(message, flush=True),
@@ -322,27 +338,45 @@ def build(
     bundle_orb(env, progress)
     progress(f"Compiling and signing the {label} companion APK")
     release_code = int(time.time() // 60)
-    subprocess.run(
-        [
-            str(REPO / "android" / ("gradlew.bat" if os.name == "nt" else "gradlew")),
-            ":app:assembleRelease",
-            f"-PbootstrapFile={bootstrap}",
-            f"-PreleaseCode={release_code}",
-            "--console=plain",
-        ],
-        cwd=REPO / "android",
-        env=env,
-        check=True,
-        capture_output=True,
-    )
+    # lintVitalAnalyzeRelease fails on Windows when a leftover Gradle daemon holds
+    # lint-cache jars (FileSystemException: used by another process). Clear the
+    # cache and run without a daemon so autobuild is not racing itself.
+    lint_cache = REPO / "android" / "app" / "build" / "intermediates" / "lint-cache"
+    if lint_cache.is_dir():
+        shutil.rmtree(lint_cache, ignore_errors=True)
+    gradle = [
+        str(REPO / "android" / ("gradlew.bat" if os.name == "nt" else "gradlew")),
+        ":app:assembleRelease",
+        f"-PbootstrapFile={bootstrap}",
+        f"-PreleaseCode={release_code}",
+        "--console=plain",
+        "--no-daemon",
+    ]
+    try:
+        subprocess.run(
+            gradle,
+            cwd=REPO / "android",
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        detail = ((exc.stderr or "") + "\n" + (exc.stdout or ""))[-8000:]
+        raise RuntimeError(
+            f"Gradle assembleRelease failed (exit {exc.returncode}):\n{detail}"
+        ) from exc
     source = REPO / "android" / "app" / "build" / "outputs" / "apk" / "release" / "app-release.apk"
+    verify_apk_native_runtimes(source)
     verifier = sdk / "build-tools" / "35.0.0" / ("apksigner.bat" if os.name == "nt" else "apksigner")
     subprocess.run([str(verifier), "verify", str(source)], env=env, check=True, capture_output=True)
     target = folder / (f"JarvisCompanion-generic-{release_code}.apk" if generic else f"jarvis-{release_code}.apk")
     shutil.copyfile(source, target)
+    release_copy = _publish_apk(target)
     result = {
         "filename": target.name,
         "path": str(target),
+        "release_path": str(release_copy),
         "sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
         "mode": "generic" if generic else "personalized",
         "features": list(REQUIRED_COMPANION_FEATURES),
@@ -352,6 +386,17 @@ def build(
         result["server_pin"] = settings["server_pin"]
     progress("APK signature verified; ready to install")
     return result
+
+
+def _publish_apk(apk: Path) -> Path:
+    """Copy the signed companion APK into <repo>/release/ as well as the build folder."""
+    source = REPO / "scripts" / "publish_customer_release.py"
+    spec = importlib.util.spec_from_file_location("publish_customer_release", source)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot load {source}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.publish_file(apk)
 
 
 def main():

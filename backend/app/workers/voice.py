@@ -13,8 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..config import load_settings, models_dir, repo_root
-from ..tts.voice_runtime_config import resolved_faster_whisper_model
+from ..config import load_settings, repo_root
+from ..tts.voice_runtime_config import resolved_faster_whisper_model, whisper_models_dir
 from ..tts.engines import (
     engine_availability,
     engine_chain_for_profile,
@@ -64,7 +64,7 @@ def whisper_model_candidates() -> list[Path]:
     if resolved:
         out.append(Path(resolved).expanduser())
     env = os.environ.get("JARVIS_WHISPER_MODEL") or ""
-    root = models_dir() / "whisper"
+    root = whisper_models_dir()
     names = [
         "ggml-base.bin",
         "ggml-base.en.bin",
@@ -394,12 +394,39 @@ async def transcribe_audio(data: bytes, filename: str = "audio.webm") -> str:
                 pass
 
 
+def _windows_whisper_cuda_ready() -> bool:
+    """Probe optional GPU dependencies before CTranslate2 lazily enters CUDA code."""
+    import ctypes
+
+    handles = []
+    for name in ("cublasLt64_12.dll", "cublas64_12.dll", "cudnn64_9.dll"):
+        candidates = [Path(sys.prefix) / "Scripts" / name, Path(sys.executable).parent / name,
+                      Path(getattr(sys, "_MEIPASS", sys.prefix)) / name, repo_root() / name]
+        loaded = None
+        for candidate in [str(p) for p in candidates if p.is_file()] + [name]:
+            try:
+                loaded = ctypes.WinDLL(candidate)
+                break
+            except OSError:
+                continue
+        if loaded is None:
+            return False
+        handles.append(loaded)
+    # Keep dependencies loaded throughout the native inference operation.
+    _windows_whisper_cuda_ready.handles = handles
+    return True
+
+
 def _transcribe_faster_whisper(path: Path, model_path: str | None) -> str:
     from faster_whisper import WhisperModel
 
     name = model_path or resolved_faster_whisper_model() or "base"
+    options = {}
+    if sys.platform == "win32" and not _windows_whisper_cuda_ready():
+        logger.warning("Whisper CUDA runtime unavailable; using CPU speech recognition")
+        options = {"device": "cpu", "compute_type": "int8"}
     try:
-        model = WhisperModel(name, local_files_only=True)
+        model = WhisperModel(name, local_files_only=True, **options)
     except Exception as exc:
         raise VoiceSTTError(
             "faster-whisper is installed but no local model is cached. "
@@ -428,7 +455,7 @@ def _transcribe_openai_whisper(path: Path, model_path: Path | None) -> str:
     if model_path and model_path.is_file():
         model = whisper.load_model(str(model_path))
     else:
-        download_root = str(models_dir() / "whisper")
+        download_root = str(whisper_models_dir())
         try:
             model = whisper.load_model("base", download_root=download_root, in_memory=False)
         except Exception as exc:
@@ -551,6 +578,9 @@ async def synthesize_speech_result(
     *,
     voice_profile_id: str | None = None,
     exact_profile: bool = False,
+    blocked_engines: frozenset[str] | set[str] | tuple[str, ...] | None = None,
+    playback: tuple[float, float, float] | None = None,
+    allow_neural_fallback: bool = False,
 ) -> SynthesizedSpeech:
     cleaned = (text or "").strip()
     if not cleaned:
@@ -563,7 +593,7 @@ async def synthesize_speech_result(
 
             catalog = get_catalog()
             profile = catalog.get_available(selected_profile_id)
-            if profile is None and voice_profile_id:
+            if profile is None and voice_profile_id and not allow_neural_fallback:
                 raise RuntimeError(f"Voice profile is not available: {selected_profile_id}")
             if profile is None:
                 profile = catalog.get(selected_profile_id)
@@ -606,6 +636,11 @@ async def synthesize_speech_result(
         )
     if not explicit_system:
         candidates = [candidate for candidate in candidates if not is_system_tts_engine(candidate)]
+    blocked = {item.strip().lower() for item in (blocked_engines or ()) if str(item).strip()}
+    if blocked:
+        # Persona speech can drop Chatterbox when it cannot have VRAM without
+        # touching the worker. The rest of the neural chain (Kokoro) still runs.
+        candidates = [candidate for candidate in candidates if candidate.strip().lower() not in blocked]
     if not candidates:
         raise RuntimeError(
             "The household neural voice is not ready. Windows SAPI will not be used as a fallback."
@@ -617,11 +652,15 @@ async def synthesize_speech_result(
             candidate_matches_profile = profile is not None and candidate == requested_engine
             candidate_profile = profile if candidate_matches_profile else None
             candidate_speaker = speaker_ref if candidate_matches_profile else ""
+            synth_kwargs: dict[str, Any] = {}
+            if playback is not None:
+                synth_kwargs["playback"] = playback
             audio = await synthesize_with_engine(
                 cleaned,
                 engine_id=candidate,
                 profile=candidate_profile,
                 speaker_ref=candidate_speaker,
+                **synth_kwargs,
             )
             actual_model = (
                 getattr(profile.tts, "model_id", "")

@@ -9,13 +9,13 @@ from app.mobile import infrastructure, store
 @pytest.fixture
 def clean_env(monkeypatch):
     for name in (
-        "JARVIS_RELAY_URL",
-        "JARVIS_RELAY_CREDENTIAL",
-        "JARVIS_RELAY_ENDPOINT",
         "JARVIS_PUSH_URL",
         "JARVIS_PUSH_CREDENTIAL",
         "JARVIS_TURN_URL",
         "JARVIS_TURN_SECRET",
+        "JARVIS_TURN_USERNAME",
+        "JARVIS_TURN_PASSWORD",
+        "JARVIS_TURN_EXPIRES_AT",
         "JARVIS_FIREBASE_CLIENT_CONFIG",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -23,29 +23,10 @@ def clean_env(monkeypatch):
 
 def test_readiness_all_false_when_unset(clean_env):
     assert infrastructure.infrastructure_readiness() == {
-        "relay_agent_configured": False,
-        "relay_endpoint_configured": False,
-        "relay_hostname_present": False,
         "push_configured": False,
         "turn_configured": False,
         "firebase_client_config_configured": False,
     }
-
-
-def test_relay_agent_requires_https_and_credential(clean_env, monkeypatch):
-    monkeypatch.setenv("JARVIS_RELAY_URL", "https://relay.example.com")
-    assert infrastructure.infrastructure_readiness()["relay_agent_configured"] is False
-    monkeypatch.setenv("JARVIS_RELAY_CREDENTIAL", "secret")
-    assert infrastructure.infrastructure_readiness()["relay_agent_configured"] is True
-    monkeypatch.setenv("JARVIS_RELAY_URL", "http://relay.example.com")
-    assert infrastructure.infrastructure_readiness()["relay_agent_configured"] is False
-
-
-def test_relay_endpoint_and_hostname(clean_env, monkeypatch):
-    monkeypatch.setenv("JARVIS_RELAY_ENDPOINT", "https://relay.example.com:15001")
-    ready = infrastructure.infrastructure_readiness()
-    assert ready["relay_endpoint_configured"] is True
-    assert ready["relay_hostname_present"] is True
 
 
 def test_push_requires_https_and_credential(clean_env, monkeypatch):
@@ -57,11 +38,24 @@ def test_push_requires_https_and_credential(clean_env, monkeypatch):
     assert infrastructure.infrastructure_readiness()["push_configured"] is False
 
 
-def test_turn_requires_url_and_secret(clean_env, monkeypatch):
+def test_turn_requires_tls_and_short_lived_credentials(clean_env, monkeypatch):
+    import time
+
+    from app.mobile.calls import ice_servers
+
     monkeypatch.setenv("JARVIS_TURN_URL", "turn:turn.example.com:3478")
+    monkeypatch.setenv("JARVIS_TURN_SECRET", "old-shared-secret")
     assert infrastructure.infrastructure_readiness()["turn_configured"] is False
-    monkeypatch.setenv("JARVIS_TURN_SECRET", "shared-secret")
+    assert ice_servers() == []
+    monkeypatch.setenv("JARVIS_TURN_USERNAME", "dedicated-relay-user")
+    monkeypatch.setenv("JARVIS_TURN_PASSWORD", "test-relay-password")
+    monkeypatch.setenv("JARVIS_TURN_EXPIRES_AT", str(int(time.time()) + 600))
+    assert ice_servers() == []
+    monkeypatch.setenv("JARVIS_TURN_URL", "turns:turn.example.com:5349")
     assert infrastructure.infrastructure_readiness()["turn_configured"] is True
+    assert ice_servers()[0]["username"] == "dedicated-relay-user"
+    monkeypatch.setenv("JARVIS_TURN_EXPIRES_AT", str(int(time.time())))
+    assert ice_servers() == []
 
 
 def test_firebase_client_config_validates_public_json(tmp_path, clean_env, monkeypatch):
@@ -97,8 +91,9 @@ async def test_infrastructure_endpoint_requires_owner_key(clean_env, tmp_path, m
 def test_infrastructure_endpoint_returns_booleans_only(clean_env, monkeypatch):
     from app.api.companion import infrastructure_status
 
-    monkeypatch.setenv("JARVIS_RELAY_URL", "https://relay.example.com")
-    monkeypatch.setenv("JARVIS_RELAY_CREDENTIAL", "do-not-leak")
+    monkeypatch.setenv("JARVIS_PUSH_URL", "https://push.example.com/v1/push")
+    monkeypatch.setenv("JARVIS_PUSH_CREDENTIAL", "do-not-leak")
     body = infrastructure_status()
-    assert body["relay_agent_configured"] is True
+    assert body["push_configured"] is True
     assert "do-not-leak" not in str(body)
+    assert all(isinstance(value, bool) for value in body.values())

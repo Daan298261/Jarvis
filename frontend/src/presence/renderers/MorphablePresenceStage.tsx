@@ -15,6 +15,8 @@ import {
 } from "../presenceLifecycle"
 import type { PersonaCloudVisual, PresencePhase, PresenceSnapshot, PresentationSettings } from "../presenceTypes"
 import { readVoiceMeter } from "../../tts/voiceAnalyser"
+import { avatarMotionProfile, sampleAvatarMotion } from "../avatarMotion"
+import { isPersonaPortraitShape, personaSafeViewport } from "../appearanceModes"
 import {
   AutoPresenceQuality,
   motifSafeAccentHex,
@@ -28,6 +30,7 @@ import {
   PRESENCE_QUALITY_DENSITIES,
 } from "../presenceQuality"
 import {
+  FIGURE_SAMPLE_ENERGY,
   createMorphablePresenceSystem,
   particleFragmentShader,
   particleVertexShader,
@@ -130,7 +133,7 @@ export function MorphablePresenceStage({
       canvas, alpha: true, antialias: false,
       powerPreference: efficient ? "low-power" : "high-performance",
     })
-    renderer.setClearColor(0x000000, 1)
+    renderer.setClearColor(0x000000, 0)
     renderer.toneMapping = THREE.ReinhardToneMapping
     renderer.toneMappingExposure = 0.82
     const scene = new THREE.Scene()
@@ -145,6 +148,7 @@ export function MorphablePresenceStage({
       uRestRemap: { value: 1 },
       uPhaseKind: { value: 0 },
       uGlow: { value: 1 },
+      uPortraitExposure: { value: 1 },
       uPointScale: { value: 1 },
       uDepthSoftness: { value: 0 },
       uBreath: { value: 0 },
@@ -153,12 +157,16 @@ export function MorphablePresenceStage({
       uPointer: { value: new THREE.Vector2(0, 0) },
       uPointerStrength: { value: 0 },
       uGesture: { value: 0 },
+      uLivingRig: { value: new THREE.Vector4(0, 0, 0, 0) },
+      uHeadPivot: { value: new THREE.Vector3() },
+      uAvatarDeform: { value: new THREE.Vector2(0, 0) },
       uColor: { value: new THREE.Color(PHASE_COLOR.idle) },
       uGold: { value: new THREE.Color(0xff941f) },
       uAccent: { value: new THREE.Color(0xd4a017) },
       uGalaxy: { value: 0 },
       uGalaxyBust: { value: 0 },
       uLattice: { value: 0 },
+      uSampleEnergy: { value: FIGURE_SAMPLE_ENERGY },
     }
     const material = new THREE.ShaderMaterial({
       uniforms,
@@ -213,6 +221,8 @@ export function MorphablePresenceStage({
     let framingCenterX = 0
     let framingCenterY = 0
     let framingCenterZ = 0
+    let framingShiftX = 0
+    let framingShiftY = 0
     let previousPhase: PresencePhase = snapshot.phase
     let alertAge = 4
     const autoQuality = new AutoPresenceQuality()
@@ -226,16 +236,33 @@ export function MorphablePresenceStage({
       const aPos = system.figure.geometry.getAttribute("aPos")
       const bPos = system.figure.geometry.getAttribute("bPos")
       // Union rest + engaged so idle scatter cannot crop crown/chin off look-at.
-      const positions = unionPresencePositions(
+      let positions = unionPresencePositions(
         aPos.array as ArrayLike<number>,
         bPos.array as ArrayLike<number>,
       )
+      if (profile.framing?.cropBelow !== undefined) {
+        const framed: number[] = []
+        for (let i = 0; i < positions.length; i += 3) {
+          if (positions[i + 1] >= profile.framing.cropBelow) framed.push(positions[i], positions[i + 1], positions[i + 2])
+        }
+        positions = new Float32Array(framed)
+      }
       const fitYaw = profile.framing?.yaw ?? PRESENCE_DEFAULT_FRAMING_YAW
+      const bounds = stage.getBoundingClientRect()
+      const home = stage.closest(".hud-home")
+      const persona = isPersonaPortraitShape(system.currentShapeId) && Boolean(home)
+      const safe = persona ? personaSafeViewport(bounds,
+        home?.querySelector(".hud-chat")?.getBoundingClientRect(),
+        home?.querySelector(".jarvis-presence-controls-table.open")?.getBoundingClientRect()) : null
       const fit = normalizedPresenceFitScale(
-        positions, aspect, camera.fov, camera.position.z,
+        positions, safe ? safe.width / safe.height : aspect, camera.fov, camera.position.z,
         fitYaw, profile.framing?.fitMargin ?? 0.88, profile.framing?.landmarks,
       )
-      framingScale = fit.scale
+      const viewHeight = 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * camera.position.z
+      framingScale = fit.scale * (safe ? safe.height / Math.max(1, bounds.height) : 1)
+      framingShiftX = safe ? (safe.centerX / Math.max(1, bounds.width) - 0.5) * viewHeight * aspect : 0
+      framingShiftY = safe ? (0.5 - safe.centerY / Math.max(1, bounds.height)) * viewHeight : 0
+      stage.dataset.presenceSafeViewport = safe ? `${safe.width.toFixed(0)}/${safe.height.toFixed(0)}` : "full"
       framingCenterX = fit.centerX
       framingCenterY = fit.centerY
       framingCenterZ = fit.centerZ
@@ -265,6 +292,11 @@ export function MorphablePresenceStage({
     }
     const observer = new ResizeObserver(resize)
     observer.observe(stage)
+    const home = stage.closest(".hud-home")
+    const composerElement = home?.querySelector(".hud-chat")
+    const menus = home?.querySelector(".jarvis-presence-controls-table")
+    if (composerElement) observer.observe(composerElement)
+    if (menus) observer.observe(menus)
     resize()
 
     const onContextLost = (event: Event) => {
@@ -352,12 +384,12 @@ export function MorphablePresenceStage({
       const listenTarget = phase === "listening" && !reduced ? 1 : 0
       uniforms.uListen.value += (listenTarget - uniforms.uListen.value) * Math.min(1, delta * 4)
       const shapeDef = resolvePresenceShape(system.currentShapeId)
-      const liveBGlow = system.currentShapeId.endsWith("_b") && typeof visual?.glow === "number"
-        ? Math.min(1.05, visual.glow * 1.18)
-        : visual?.glow
-      const appearance = resolveDotAppearance(shapeDef.appearance, { ...visual, glow: liveBGlow })
+      const appearance = resolveDotAppearance(shapeDef.appearance, visual)
       uniforms.uGlow.value = appearance.glow
-      const personaScale = visual?.scale && visual.scale > 0 ? visual.scale : 1
+      uniforms.uPortraitExposure.value = shapeDef.appearance?.portraitExposure ?? 1
+      stage.dataset.presenceExposure = uniforms.uPortraitExposure.value.toFixed(3)
+      const requestedScale = visual?.scale && visual.scale > 0 ? visual.scale : 1
+      const personaScale = shapeDef.rig ? Math.min(1.12, requestedScale) : requestedScale
       bust.scale.setScalar(framingScale * personaScale)
       uniforms.uActivity.value += (activity - uniforms.uActivity.value)
         * (reduced ? 1 : Math.min(1, delta * 3))
@@ -371,8 +403,9 @@ export function MorphablePresenceStage({
       uniforms.uLattice.value = system.morphValue()
       system.setGalaxy(galaxyOn)
       system.syncStars(animationTime, reduced ? 0 : 1)
-      const clear = galaxyOn || current.transparentBackdrop
-      renderer.setClearColor(0x000000, clear ? 0 : 1)
+      // Alpha stays 0 now that the canvas is unmasked and chat chrome no longer
+      // backdrop-filters it. An opaque black clear is what failed WebView2 tiles paint.
+      renderer.setClearColor(0x000000, 0)
       const meterNow = galaxyOn && (phase === "speaking" || phase === "listening") ? readVoiceMeter() : null
       const speechLevel = !reduced && meterNow && meterNow.attached && meterNow.kind === "tts" && phase === "speaking"
         ? THREE.MathUtils.clamp(meterNow.level, 0, 1)
@@ -428,21 +461,31 @@ export function MorphablePresenceStage({
         { centerX: framingCenterX, centerY: framingCenterY, centerZ: framingCenterZ },
         fitScale,
       )
-      const framedX = basePos[0] + yawOffset.x
-      const framedY = basePos[1] + yawOffset.y
+      const framedX = basePos[0] + yawOffset.x + framingShiftX
+      const framedY = basePos[1] + yawOffset.y + framingShiftY
       const framedZ = basePos[2] + yawOffset.z
       const mode = current.settings.attentionMode
       const follow = !reduced && mode !== "off"
       const att = attentionRef.current
       const morphNow = system.morphValue()
-      const yawGain = THREE.MathUtils.degToRad(3.2)
-      const pitchGain = THREE.MathUtils.degToRad(1.35)
+      const volumetricPersona = system.currentShapeId.startsWith("portrait_") && system.currentShapeId.endsWith("_b")
+      const fullBody = Boolean(shapeDef.rig)
+      const livingBody = fullBody || system.currentShapeId.endsWith("_living_b")
+      const yawGain = THREE.MathUtils.degToRad(volumetricPersona ? 18 : 3.2)
+      const pitchGain = THREE.MathUtils.degToRad(volumetricPersona ? 9 : 1.35)
+      const idleMotion = reduced ? 0 : Math.max(0, animation)
+      const motionProfile = avatarMotionProfile(system.currentShapeId)
+      const motion = sampleAvatarMotion(motionProfile, animationTime, animation, reduced)
+      bust.scale.setScalar(fitScale * motion.scale)
+      bust.rotation.z = motion.roll
+      // Deform only the detailed persona relief. Humanoid artwork remains solid.
+      uniforms.uAvatarDeform.value.set(volumetricPersona ? motion.flutter : 0, volumetricPersona ? motion.ripple : 0)
       const rotationLerp = 1 - Math.exp(-delta * 3.4)
       if (!follow) {
-        bust.rotation.set(0, baseYaw, 0)
+        bust.rotation.set(motion.pitch, baseYaw + motion.yaw, motion.roll)
         bust.position.set(
-          framedX,
-          framedY + (reduced ? 0 : Math.sin(animationTime * 1.05) * 0.016),
+          framedX + motion.x,
+          framedY + motion.y,
           framedZ,
         )
         uniforms.uPointerStrength.value = 0
@@ -451,11 +494,11 @@ export function MorphablePresenceStage({
         const ax = att.x
         const ay = att.y
         const yawFollow = morphNow
-        bust.rotation.y += ((baseYaw + ax * yawGain * yawFollow) - bust.rotation.y) * rotationLerp
-        bust.rotation.x += ((-ay * pitchGain * yawFollow) - bust.rotation.x) * rotationLerp
-        bust.position.x = framedX
+        bust.rotation.y += ((baseYaw + motion.yaw + ax * yawGain * yawFollow) - bust.rotation.y) * rotationLerp
+        bust.rotation.x += ((motion.pitch - ay * pitchGain * yawFollow) - bust.rotation.x) * rotationLerp
+        bust.position.x = framedX + motion.x
         bust.position.z = framedZ
-        bust.position.y = framedY + Math.sin(animationTime * 1.05) * 0.016
+        bust.position.y = framedY + motion.y
         uniforms.uPointer.value.set(ax * 1.45, 0.12 - ay * 1.35)
         const pointerTarget = THREE.MathUtils.clamp(att.confidence, 0, 1) * restAttractGain(morphNow)
         uniforms.uPointerStrength.value += (pointerTarget - uniforms.uPointerStrength.value)
@@ -463,6 +506,24 @@ export function MorphablePresenceStage({
         const gestureTarget = att.source === "camera" ? att.gesture : 0
         uniforms.uGesture.value += (gestureTarget - uniforms.uGesture.value) * Math.min(1, delta * 4)
       }
+      // The chest stays rooted while the neck tracks attention independently.
+      const headYaw = livingBody
+        ? uniforms.uLivingRig.value.y + ((motion.yaw + (follow ? att.x * yawGain * morphNow : 0)) - uniforms.uLivingRig.value.y) * (reduced ? 1 : rotationLerp)
+        : bust.rotation.y - baseYaw
+      const headPitch = livingBody
+        ? uniforms.uLivingRig.value.z + ((motion.pitch - (follow ? att.y * pitchGain * morphNow : 0)) - uniforms.uLivingRig.value.z) * (reduced ? 1 : rotationLerp)
+        : bust.rotation.x
+      uniforms.uLivingRig.value.set(fullBody ? 2 : livingBody ? 1 : 0, headYaw, headPitch, reduced ? 0 : Math.sqrt(Math.max(0, animation)))
+      if (shapeDef.rig) uniforms.uHeadPivot.value.fromArray(shapeDef.rig.headPivot)
+      if (livingBody) bust.rotation.set(motion.pitch * 0.25, baseYaw + motion.yaw * 0.25, motion.roll * 0.35)
+      stage.dataset.presenceBody = fullBody ? "full" : livingBody ? "articulated" : "head"
+      stage.dataset.presenceAnatomy = shapeDef.rig?.anatomy || ""
+      stage.dataset.presenceHeadYaw = headYaw.toFixed(3)
+      stage.dataset.presenceYaw = bust.rotation.y.toFixed(3)
+      stage.dataset.presencePitch = bust.rotation.x.toFixed(3)
+      stage.dataset.presenceMotion = String(idleMotion)
+      stage.dataset.presenceAnimation = motionProfile.name
+      stage.dataset.presenceHover = motion.y.toFixed(4)
       try {
         if (composer && bloomPass.enabled) composer.render()
         else renderer.render(scene, camera)

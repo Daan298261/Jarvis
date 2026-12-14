@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sse_starlette.sse import EventSourceResponse
 
+from ..inference.idle_unload import IDLE_UNLOAD
 from ..agent.chat_turns import visible_chat_turns
 from ..agent.execution_status import (
     active_worker,
@@ -105,7 +106,14 @@ def _task_dict(
             extra = []
     task_class = getattr(task, "task_class", None) or ""
     security_role = getattr(task, "security_role", None) or ""
-    allowed_tools = sorted(tool_names_for(task_class, extra, security_role=security_role))
+    allowed_tools = sorted(
+        tool_names_for(
+            task_class,
+            extra,
+            security_role=security_role,
+            prompt=getattr(task, "prompt", None) or "",
+        )
+    )
     db_exposed = [item for item in (getattr(task, "exposed_tools", None) or "").split(",") if item]
     current_allowed = set(allowed_tools)
     exposed_tools = [item for item in db_exposed if item in current_allowed] if db_exposed else allowed_tools
@@ -217,6 +225,7 @@ async def create_task(body: TaskCreate):
                 assert_mode_entitled(body.security_role)
             except SecurityAgentDenied as exc:
                 raise HTTPException(403, str(exc)) from exc
+        IDLE_UNLOAD.touch()  # an owner-started task is a real owner turn: lifts the hold before it loads
         task = await AGENT.create_task(
             prompt,
             body.autonomy,
@@ -277,6 +286,8 @@ async def get_task(task_id: str):
             }
             for e in events
         ]
+        from ..agent.task_workflow import workflow_payload
+        payload["prompt_steps"] = await workflow_payload(task_id)
         return payload
 
 
@@ -292,7 +303,10 @@ async def get_task_observability(task_id: str):
         children = (
             await session.execute(select(DelegatedWorker).where(DelegatedWorker.parent_task_id == task_id))
         ).scalars().all()
-        return observability_export(task, list(events), children=list(children))
+        payload = observability_export(task, list(events), children=list(children))
+        from ..agent.task_workflow import workflow_payload
+        payload["prompt_steps"] = await workflow_payload(task_id)
+        return payload
 
 
 @router.post("/{task_id}/continue")
@@ -307,6 +321,7 @@ async def continue_task(task_id: str, body: ContinueBody | None = None):
                 approved = True
             else:
                 approved = bool(body.approve)
+            IDLE_UNLOAD.touch()  # an owner approval is an owner turn: lifts the Unload hold before the runner loads
             task = await AGENT.confirm_task(
                 task_id,
                 approved,
@@ -318,6 +333,7 @@ async def continue_task(task_id: str, body: ContinueBody | None = None):
             if body.media_ids:
                 suffix = _media_prompt_suffix(body.media_ids)
                 extra = f"{extra}{suffix}".strip() or "Review the attached media."
+            IDLE_UNLOAD.touch()  # an owner-started task is a real owner turn: lifts the hold before it loads
             task = await AGENT.continue_task(task_id, extra or body.prompt)
         return _task_dict(task)
     except KillSwitchActive as exc:
@@ -340,5 +356,5 @@ async def cancel_task(task_id: str):
 
 
 @router.get("/{task_id}/events")
-async def task_events(task_id: str):
-    return EventSourceResponse(BUS.stream(task_id))
+async def task_events(task_id: str, current_turn: bool = False):
+    return EventSourceResponse(BUS.stream(task_id, current_turn=current_turn))

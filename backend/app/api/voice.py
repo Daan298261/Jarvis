@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import time
+import asyncio
+import logging
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
+from ..inference.idle_unload import IDLE_UNLOAD
 from ..agent.loop import AGENT
 from ..config import load_settings
 from ..persona.quiet import should_speak_chat_reply
 from ..tts.engines import engine_availability
-from ..workers.voice import VoiceSTTError, synthesize_speech_result, transcribe_audio, voice_status
+from ..tts.persona_speech import SpeechRefused, speak_text
+from ..workers.voice import VoiceSTTError, transcribe_audio, voice_status
 
 router = APIRouter(prefix="/api/voice", tags=["voice"])
 
@@ -22,34 +26,48 @@ class VoiceIn(BaseModel):
 
 class SpeakIn(BaseModel):
     text: str
+    # Ignored for model speech. The server resolves the active persona voice.
+    # Catalog preview stays on /api/voice-profiles/{id}/preview.
     voice_profile_id: str | None = Field(
         default=None,
         min_length=1,
         max_length=80,
         pattern=r"^[a-z0-9_]+$",
     )
+    lane: str | None = Field(default=None, max_length=32)
+    model: str | None = Field(default=None, max_length=120)
 
 
-def _stt_error_response(exc: VoiceSTTError) -> JSONResponse:
-    status = exc.status or voice_status()
-    return JSONResponse(
-        status_code=503,
-        content={
-            "error": exc.code,
-            "detail": str(exc),
-            "install_hint": exc.install_hint or status.get("install_hint", ""),
-            "voice_status": status,
-        },
+async def _stt_error_response(code: str) -> JSONResponse:
+    # Select only public messages. Never expose a voice backend exception's
+    # diagnostic text, embedded status, or paths in the response.
+    choices = (
+        ("stt_needs_ffmpeg", "Audio conversion requires FFmpeg."),
+        ("stt_convert_failed", "The audio could not be converted."),
+        ("stt_unavailable", "Speech recognition is unavailable."),
+        ("stt_model_missing", "The speech recognition model is unavailable."),
+        ("stt_empty", "No clear speech was detected."),
     )
+    public_code, detail = next(
+        ((kind, text) for kind, text in choices if code == kind),
+        ("stt_failed", "Speech recognition could not complete."),
+    )
+    status = await asyncio.to_thread(voice_status)
+    return JSONResponse(status_code=503, content={
+        "error": public_code,
+        "detail": detail,
+        "install_hint": status.get("install_hint", ""),
+        "voice_status": status,
+    })
 
 
 @router.get("/status")
 async def get_voice_status():
     settings = load_settings()
-    status = voice_status()
+    status = await asyncio.to_thread(voice_status)
     tts_backend = status.get("tts")
     runtime = status.get("tts_runtime") or {}
-    status["engines"] = engine_availability()
+    status["engines"] = await asyncio.to_thread(engine_availability)
     status["stt_backend_preference"] = settings.voice.stt_backend
     status["voicestudio_url"] = settings.voice.voicestudio_url
     status["whisper_model"] = settings.voice.whisper_model or None
@@ -69,6 +87,7 @@ async def voice_command(body: VoiceIn):
     text = (body.text or "").strip()
     if not text:
         raise HTTPException(400, "text is required")
+    IDLE_UNLOAD.touch()  # an owner-started task is a real owner turn: lifts the hold before it loads
     task = await AGENT.create_task(text, body.autonomy)
     return {"task_id": task.id, "status": task.status, "transcript": text}
 
@@ -82,12 +101,11 @@ async def voice_listen(audio: UploadFile = File(...), autonomy: str | None = For
     try:
         transcript = await transcribe_audio(data, audio.filename or "audio.webm")
     except VoiceSTTError as exc:
-        return _stt_error_response(exc)
+        return await _stt_error_response(exc.code)
     except RuntimeError as exc:
-        status = voice_status()
-        return _stt_error_response(
-            VoiceSTTError(str(exc), code="stt_failed", install_hint=status.get("install_hint") or "")
-        )
+        logging.getLogger(__name__).warning("Speech recognition failed (%s)", type(exc).__name__)
+        return await _stt_error_response("stt_failed")
+    IDLE_UNLOAD.touch()  # an owner-started task is a real owner turn: lifts the hold before it loads
     task = await AGENT.create_task(transcript, autonomy)
     return {
         "task_id": task.id,
@@ -104,12 +122,10 @@ async def voice_transcribe(audio: UploadFile = File(...)):
     try:
         transcript = await transcribe_audio(data, audio.filename or "audio.webm")
     except VoiceSTTError as exc:
-        return _stt_error_response(exc)
+        return await _stt_error_response(exc.code)
     except RuntimeError as exc:
-        status = voice_status()
-        return _stt_error_response(
-            VoiceSTTError(str(exc), code="stt_failed", install_hint=status.get("install_hint") or "")
-        )
+        logging.getLogger(__name__).warning("Speech recognition failed (%s)", type(exc).__name__)
+        return await _stt_error_response("stt_failed")
     return {"transcript": transcript}
 
 
@@ -123,9 +139,16 @@ async def voice_speak(body: SpeakIn):
     if not text:
         return Response(status_code=204)
     try:
-        result = await synthesize_speech_result(text, voice_profile_id=body.voice_profile_id)
+        result = await speak_text(
+            text,
+            lane=body.lane or "worker",
+            model=body.model or "",
+        )
+    except SpeechRefused:
+        return Response(status_code=204)
     except RuntimeError as exc:
-        raise HTTPException(503, str(exc)) from exc
+        logging.getLogger(__name__).warning("Speech synthesis failed (%s)", type(exc).__name__)
+        raise HTTPException(503, "Speech synthesis could not complete.") from exc
     duration_ms = (time.perf_counter() - started) * 1000
     return Response(
         content=result.audio,

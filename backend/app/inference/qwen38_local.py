@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import re
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -28,6 +31,8 @@ EVERYDAY_PROFILE_NAMES = frozenset({"balanced", "fast", "quality", "qwen38_9b"})
 PINNED_PROFILE_NAMES = frozenset(
     {"expert", "ornith_9b", "ornith_35b", "bootstrap"}
 )
+_PATH_CACHE: tuple[str, float, list[Path]] | None = None
+_PATH_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -85,28 +90,58 @@ def _lmstudio_root() -> Path:
     return resolve_models_root()
 
 
-def discover_qwen38_9b_candidates(extra_roots: list[Path] | None = None) -> list[DiscoveredQwen38]:
-    roots = [models_dir(), _lmstudio_root()]
+def _owner_gguf_paths(extra_roots: list[Path] | None = None) -> list[Path]:
+    global _PATH_CACHE
+    # The status rail polls frequently. Do not recursively walk every weight
+    # directory twice per poll, or run overlapping scans from status/loader.
+    if extra_roots is not None or os.environ.get("PYTEST_CURRENT_TEST"):
+        return _scan_owner_gguf_paths(extra_roots)
+    key = str(models_dir()) + ":" + str(_lmstudio_root())
+    with _PATH_LOCK:
+        if _PATH_CACHE and _PATH_CACHE[0] == key and time.monotonic() - _PATH_CACHE[1] < 30:
+            return list(_PATH_CACHE[2])
+        paths = _scan_owner_gguf_paths()
+        _PATH_CACHE = (key, time.monotonic(), paths)
+        return list(paths)
+
+
+def _scan_owner_gguf_paths(extra_roots: list[Path] | None = None) -> list[Path]:
+    from .lmstudio_catalog import extra_volume_loose_ggufs, extra_volume_model_roots
+
+    roots = [models_dir(), _lmstudio_root(), *extra_volume_model_roots()]
     if extra_roots:
         roots.extend(extra_roots)
     seen: set[str] = set()
-    found: list[DiscoveredQwen38] = []
+    paths: list[Path] = []
     for root in roots:
         for path in _iter_ggufs(root):
             marker = str(path.resolve()) if path.exists() else str(path)
             if marker in seen:
                 continue
-            if not is_qwen38_9b_filename(path.name):
-                continue
             seen.add(marker)
-            found.append(
-                DiscoveredQwen38(
-                    path=path,
-                    filename=path.name,
-                    uncensored=is_uncensored_filename(path.name),
-                    quantization=_quant_from_name(path.name),
-                )
+            paths.append(path)
+    for path in extra_volume_loose_ggufs():
+        marker = str(path.resolve()) if path.exists() else str(path)
+        if marker in seen:
+            continue
+        seen.add(marker)
+        paths.append(path)
+    return paths
+
+
+def discover_qwen38_9b_candidates(extra_roots: list[Path] | None = None) -> list[DiscoveredQwen38]:
+    found: list[DiscoveredQwen38] = []
+    for path in _owner_gguf_paths(extra_roots):
+        if not is_qwen38_9b_filename(path.name):
+            continue
+        found.append(
+            DiscoveredQwen38(
+                path=path,
+                filename=path.name,
+                uncensored=is_uncensored_filename(path.name),
+                quantization=_quant_from_name(path.name),
             )
+        )
     found.sort(key=lambda item: (not item.uncensored, _quant_rank(item.quantization), item.filename.lower()))
     return found
 
@@ -122,27 +157,18 @@ def discover_qwen38_9b_uncensored(extra_roots: list[Path] | None = None) -> Disc
 
 def discover_qwen38_27b_heretic(extra_roots: list[Path] | None = None) -> DiscoveredQwen38 | None:
     """Find the requested internal Qwen3.8 27B Heretic/RVN quantization."""
-    roots = [models_dir(), _lmstudio_root()]
-    if extra_roots:
-        roots.extend(extra_roots)
     found: list[DiscoveredQwen38] = []
-    seen: set[str] = set()
-    for root in roots:
-        for path in _iter_ggufs(root):
-            if not is_qwen38_27b_heretic_path(path):
-                continue
-            marker = str(path.resolve()) if path.exists() else str(path)
-            if marker in seen:
-                continue
-            seen.add(marker)
-            found.append(
-                DiscoveredQwen38(
-                    path=path,
-                    filename=path.name,
-                    uncensored=True,
-                    quantization=_quant_from_name(path.name),
-                )
+    for path in _owner_gguf_paths(extra_roots):
+        if not is_qwen38_27b_heretic_path(path):
+            continue
+        found.append(
+            DiscoveredQwen38(
+                path=path,
+                filename=path.name,
+                uncensored=True,
+                quantization=_quant_from_name(path.name),
             )
+        )
     found.sort(key=lambda item: (item.filename.lower() != HERETIC_27B_FILENAME.lower(), _quant_rank(item.quantization), item.filename.lower()))
     return found[0] if found else None
 

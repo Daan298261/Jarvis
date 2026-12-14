@@ -1,15 +1,16 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Compile JarvisSetup.exe with Inno Setup (iscc).
+  Compile AnzuSetup.exe with Inno Setup (iscc).
 
 .DESCRIPTION
   Run from the repository root or from installer/windows.
-  By default the build first stages the Ornith 1.5 9B Q4_K_M bootstrap model,
-  producing an installer that can start with local inference without a model
-  download on the target PC.
+  By default the build first stages the Ornith 1.5 9B Q4_K_M bootstrap model
+  and the Qwen3.5-2B Q4_K_M front-lane model, producing an installer that can
+  start with local inference and a warm front lane without those downloads
+  on the target PC.
 
-  Output: installer/windows/dist/JarvisSetup.exe.
+  Output: installer/windows/dist/AnzuSetup.exe.
 
 .PARAMETER SkipBootstrapModel
   Developer-only escape hatch. Builds an installer without the large offline
@@ -20,17 +21,31 @@
 
 .PARAMETER Release
   Product release cut. Creates gitignored `.vendor/license-issuer` keys if
-  needed and writes Jarvis-unrestricted.jarvis-license beside JarvisSetup.exe.
+  needed and writes Jarvis-unrestricted.jarvis-license beside AnzuSetup.exe.
   1.4.6 shipped without this file; later releases must not.
 
 .PARAMETER SkipDesktopShell
   Skip building/staging Jarvis Desktop (Tauri). Release cuts require the desktop shell.
+
+.PARAMETER SkipFrontModel
+  Developer-only escape hatch. Builds an installer without the bundled
+  Qwen3.5-2B front-lane weights. Forbidden with -Release.
+
+.PARAMETER DriveReleasesPath
+  Optional external folder, such as the Google Drive "Jarvis Releases"
+  directory. Every build copies customer deliverables into the gitignored
+  repo folder <repoRoot>\release\ (installer exe, issued license, license
+  manager, companion APK when present). When -DriveReleasesPath is set, that
+  same set is copied from release\ into this path. When the parameter is
+  omitted, only the in-repo release\ copy runs.
 #>
 param(
     [switch]$SkipBootstrapModel,
     [switch]$SkipVoicePack,
     [switch]$SkipDesktopShell,
-    [switch]$Release
+    [switch]$SkipFrontModel,
+    [switch]$Release,
+    [string]$DriveReleasesPath = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -40,6 +55,8 @@ $Root = (Resolve-Path (Join-Path $ScriptDir "..\..")).Path
 $Iss = Join-Path $ScriptDir "Jarvis.iss"
 $OutDir = Join-Path $ScriptDir "dist"
 $BootstrapModel = Join-Path $ScriptDir "payload\models\bootstrap\Ornith-1.5-9B-Q4_K_M.gguf"
+$FrontModel = Join-Path $ScriptDir "payload\models\Qwen3.5-2B-GGUF\Qwen3.5-2B-Q4_K_M.gguf"
+$FrontModelBytes = 1280835840
 $VoiceModelMarker = Join-Path $ScriptDir "payload\models\tts\kokoro-82m\.jarvis_staged_ok"
 
 function Find-Iscc {
@@ -75,6 +92,20 @@ if (-not $SkipBootstrapModel) {
     }
 } else {
     Write-Warning "Building without bundled bootstrap model (-SkipBootstrapModel)."
+}
+
+if ($Release -and $SkipFrontModel) {
+    throw "Release cuts cannot use -SkipFrontModel. The installer must ship the Qwen3.5-2B front model."
+}
+if (-not $SkipFrontModel) {
+    Write-Host "==> Staging bundled Qwen3.5-2B front model" -ForegroundColor Cyan
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $ScriptDir "stage-front-model.ps1")
+    if ($LASTEXITCODE -ne 0) { throw "Front model staging failed with exit code $LASTEXITCODE" }
+    if (-not (Test-Path $FrontModel) -or (Get-Item $FrontModel).Length -ne $FrontModelBytes) {
+        throw "Front model payload not ready: $FrontModel"
+    }
+} else {
+    Write-Warning "Building without bundled Qwen3.5-2B front model (-SkipFrontModel)."
 }
 
 if (-not $SkipVoicePack) {
@@ -117,27 +148,44 @@ foreach ($asset in [regex]::Matches($portalHtml, '/assets/[^" ]+\.(?:js|css)')) 
     if (-not (Test-Path $assetPath)) { throw "Portal asset missing: $assetPath" }
 }
 
+$sponsor100 = Join-Path $ScriptDir "assets\sponsor\bgp-logo-100.png"
+$sponsor150 = Join-Path $ScriptDir "assets\sponsor\bgp-logo-150.png"
+foreach ($asset in @($sponsor100, $sponsor150)) {
+    if (-not (Test-Path -LiteralPath $asset)) { throw "Sponsor logo missing: $asset" }
+    $bytes = (Get-Item -LiteralPath $asset).Length
+    if ($bytes -gt 65536) { throw "Sponsor logo is too large to ship ($bytes bytes): $asset" }
+}
+foreach ($original in @("Logo_black.png", "Logo_white.png")) {
+    if (Test-Path -LiteralPath (Join-Path $ScriptDir "assets\sponsor\$original")) {
+        throw "Full-size $original must stay out of the installer asset tree."
+    }
+}
+
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 Write-Host "Compiling $Iss ..."
 $defines = @()
 if ($SkipBootstrapModel) { $defines += "/DSkipBootstrapModel=1" }
+if ($SkipFrontModel) { $defines += "/DSkipFrontModel=1" }
 if ($SkipVoicePack) { $defines += "/DSkipVoicePack=1" }
 if ($SkipDesktopShell) { $defines += "/DSkipDesktopShell=1" }
 & $iscc @defines "/O$OutDir" $Iss
 if ($LASTEXITCODE -ne 0) { throw "iscc failed with exit code $LASTEXITCODE" }
 
-$exe = Join-Path $OutDir "JarvisSetup.exe"
+$exe = Join-Path $OutDir "AnzuSetup.exe"
 if (-not (Test-Path $exe)) { throw "Expected output not found: $exe" }
 Write-Host ""
 Write-Host "Built: $exe" -ForegroundColor Green
 if (-not $SkipBootstrapModel) {
     Write-Host "Includes: Ornith 1.5 9B Q4_K_M bootstrap weights" -ForegroundColor Green
 }
+if (-not $SkipFrontModel) {
+    Write-Host "Includes: Qwen3.5-2B Q4_K_M front-lane weights" -ForegroundColor Green
+}
 if (-not $SkipVoicePack) {
     Write-Host "Includes: Kokoro-82M default household butler voice" -ForegroundColor Green
 }
 if (-not $SkipDesktopShell) {
-    Write-Host "Includes: Jarvis Desktop (Tauri) + backend sidecar" -ForegroundColor Green
+    Write-Host "Includes: ANZU Desktop (Tauri) + backend sidecar" -ForegroundColor Green
 }
 
 Write-Host "==> Vendor license manager JarvisLicenseManager (vendor machine only; skipped on the public tree)" -ForegroundColor Cyan
@@ -163,8 +211,17 @@ if ($Release -and (-not (Test-Path $unrestricted) -or (Get-Item $unrestricted).L
     throw "Release cut must write $unrestricted. 1.4.6 shipped without a generated license file; following releases must issue it as a build step."
 }
 
-if ($Release) {
-    Write-Host "==> Staging Releases/r* deliverable folder" -ForegroundColor Cyan
-    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $ScriptDir "stage-release-folder.ps1")
-    if ($LASTEXITCODE -ne 0) { throw "stage-release-folder.ps1 failed with exit code $LASTEXITCODE" }
+# Every build, not only -Release: customer deliverables also land in <repo>\release\.
+# -DriveReleasesPath copies that same set from release\ to the external folder.
+Write-Host "==> Publishing customer deliverables to release\" -ForegroundColor Cyan
+$publishArgs = @()
+if ($DriveReleasesPath) {
+    $publishArgs += "-DriveReleasesPath"
+    $publishArgs += $DriveReleasesPath
 }
+if ($Release) {
+    $publishArgs += "-StageVersionedHotfix"
+    Write-Host "==> Also staging Releases/r* hotfix notes" -ForegroundColor Cyan
+}
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $ScriptDir "stage-release-folder.ps1") @publishArgs
+if ($LASTEXITCODE -ne 0) { throw "stage-release-folder.ps1 failed with exit code $LASTEXITCODE" }

@@ -76,7 +76,7 @@ def ingest_all_profiles(
                 ingest_profile(client, profile_id=profile_id, start_date=start_date, end_date=end_date)
             )
         except IngestionError as exc:
-            errors.append({"profile_id": profile_id, "error": str(exc)})
+            errors.append({"profile_id": profile_id, "error": "Amazon Ads reporting could not be retrieved for this profile."})
             logger.warning("Partial ingestion failure for %s: %s", profile_id, exc)
     return {"results": results, "errors": errors, "partial_failure": bool(errors)}
 

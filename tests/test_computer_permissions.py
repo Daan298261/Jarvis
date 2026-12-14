@@ -66,6 +66,26 @@ def test_computer_permissions_browser_use_local_network(permission_store):
     assert permission_ids_for_tool("web_fetch", {"url": "https://example.com"}) == ["network.internet"]
     assert permission_ids_for_tool("web_fetch", {"url": "http://192.168.1.1/status"}) == ["network.local"]
     assert permission_ids_for_tool("browser", {"url": "http://nas.local"}) == ["network.local"]
+    assert permission_ids_for_tool("browser", {"url": "http://wsl.localhost:3000"}) == ["network.local"]
+    assert permission_ids_for_tool("web_fetch", {"url": "http://host.docker.internal:8080"}) == ["network.local"]
+    assert permission_ids_for_tool("browser", {"url": "file:///home/owner/Documents/notes.html"}) == []
+    assert permission_ids_for_tool("external_ingest", {"url": "https://example.com"}) == ["network.internet"]
+    assert permission_ids_for_tool("external_ingest", {"url": "http://192.168.1.10/share"}) == ["network.local"]
+    assert permission_ids_for_tool("python", {"action": "run_code", "code": "print(1)"}) == []
+    assert permission_ids_for_tool(
+        "python",
+        {"action": "run_code", "code": "import urllib.request; urllib.request.urlopen('https://example.com')"},
+    ) == ["network.internet"]
+    assert permission_ids_for_tool("python", {"action": "install", "packages": ["httpx"]}) == ["network.internet"]
+    assert permission_ids_for_tool("terminal", {"command": "echo hi"}) == []
+    assert permission_ids_for_tool("terminal", {"command": "curl https://example.com"}) == ["network.internet"]
+    assert permission_ids_for_tool("terminal", {"command": "curl http://192.168.1.10/status"}) == ["network.local"]
+    assert permission_ids_for_tool("terminal", {"command": "git pull origin main"}) == ["network.internet"]
+    assert permission_ids_for_tool("terminal", {"command": "docker pull nginx"}) == ["network.internet"]
+    assert permission_ids_for_tool(
+        "open_interpreter",
+        {"action": "delegate", "goal": "fetch https://example.com"},
+    ) == ["network.internet"]
 
 
 def test_allow_once_is_consumed_after_use(permission_store):
@@ -125,7 +145,38 @@ def test_web_fetch_spoken_prompt_asks_to_grant_internet(permission_store):
     )
     assert payload["permission_id"] == "network.internet"
     assert "search the internet" in payload["spoken_prompt"].lower()
-    assert "sir" in payload["spoken_prompt"].lower()
+    assert "sir" not in payload["spoken_prompt"].lower()
+    assert payload["spoken_prompt"].startswith("I need your permission")
+
+
+def test_spoken_permission_prompt_uses_address_style(permission_store, monkeypatch):
+    from app.config import AppSettings, SocialCommentarySettings
+
+    apply_grant("network.internet", "ask")
+    sir = AppSettings(social_commentary=SocialCommentarySettings(address_style="sir_maam"))
+    named = AppSettings(
+        social_commentary=SocialCommentarySettings(
+            address_style="configured",
+            configured_address_name="Alex",
+        )
+    )
+    monkeypatch.setattr("app.tts.persona_speech.load_settings", lambda: sir)
+    sir_prompt = confirmation_payload_for_tool(
+        call_id="call-web-sir",
+        name="web_fetch",
+        arguments={"url": "https://example.com"},
+    )["spoken_prompt"]
+    assert sir_prompt.startswith("Sir, ")
+    assert "search the internet" in sir_prompt.lower()
+
+    monkeypatch.setattr("app.tts.persona_speech.load_settings", lambda: named)
+    named_prompt = confirmation_payload_for_tool(
+        call_id="call-web-alex",
+        name="web_fetch",
+        arguments={"url": "https://example.com"},
+    )["spoken_prompt"]
+    assert named_prompt.startswith("Alex, ")
+    assert "sir" not in named_prompt.lower()
 
 
 def test_interpret_spoken_grant_maps_yes_always_no():
@@ -222,3 +273,46 @@ def test_computer_use_plan_endpoint(jarvis_env, permission_store, monkeypatch):
     assert any("192.168.1.40" in part for part in body["rdp"]["command"])
     isolate = client.post("/api/computer-use/blue/isolate", json={"device": "cam-1", "reason": "owned LAN"})
     assert isolate.status_code == 403
+
+
+def test_git_clone_permission_ids():
+    from app.policy.computer_permissions import looks_remote_git_source
+
+    assert looks_remote_git_source("https://github.com/example/repo.git")
+    assert looks_remote_git_source("git@github.com:example/repo.git")
+    assert not looks_remote_git_source("/home/owner/src/repo")
+    assert not looks_remote_git_source(r"D:\Projects\repo")
+    assert permission_ids_for_tool("git", {"action": "clone", "url": "https://github.com/example/repo.git"}) == [
+        "network.internet"
+    ]
+    assert permission_ids_for_tool("git", {"action": "clone", "url": "/home/owner/src/repo"}) == []
+    assert permission_ids_for_tool("git", {"action": "fetch"}) == ["network.internet"]
+    assert permission_ids_for_tool("git", {"action": "status"}) == []
+    assert permission_ids_for_tool(
+        "git",
+        {"action": "clone", "url": "http://nas.local/git/repo.git"},
+    ) == ["network.local"]
+
+
+def test_hexstrike_permission_rationale_defers_to_explicit_use(permission_store):
+    """cyber.hexstrike stays ask-by-default; copy says it is only for start/operate."""
+    from app.policy.computer_permissions import (
+        CATALOG,
+        describe_permission,
+        spoken_prompt_for_permission,
+    )
+
+    spec = next(item for item in CATALOG if item.id == "cyber.hexstrike")
+    assert spec.default == "ask"
+    assert "Asked only when" in spec.detail
+    assert "command/payload" in spec.detail.lower()
+    spoken = spoken_prompt_for_permission("cyber.hexstrike")
+    assert "HexStrike" in spoken
+    assert "permission" in spoken.lower()
+    assert "start the local suite" in spoken.lower() or "operator" in spoken.lower()
+    detail = describe_permission("cyber.hexstrike")
+    assert detail["id"] == "cyber.hexstrike"
+    assert "Asked only when" in detail["detail"]
+    assert detail["default"] == "ask"
+
+

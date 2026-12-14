@@ -100,9 +100,9 @@ def resolve_status() -> dict[str, Any]:
     endpoint_error = ""
     try:
         endpoint = validate_base_url(settings.base_url, allow_remote=settings.allow_remote)
-    except ValueError as exc:
+    except ValueError:
         endpoint = ""
-        endpoint_error = str(exc)
+        endpoint_error = "The configured Supermemory endpoint is invalid or not permitted."
     key_bound = bool(_api_key())
     configured = bool(settings.enabled and endpoint and key_bound)
     binary = Path(app_config.repo_root()) / "runtime" / "supermemory" / "supermemory-server.exe"
@@ -141,8 +141,19 @@ async def _request_json(method: str, path: str, *, payload: dict[str, Any] | Non
     if not key:
         raise SupermemoryNotConfigured("Supermemory API key is not configured")
     headers = {"Authorization": f"Bearer {key}", "Accept": "application/json"}
+    target = f"{base_url}{path}"
+    from ..policy.network_http import require_http_url_allowed
+
     try:
-        async with httpx.AsyncClient(timeout=settings.timeout_ms / 1000.0, trust_env=False) as client:
+        require_http_url_allowed(target, tool="web_fetch")
+    except PermissionError as exc:
+        raise SupermemoryError(str(exc)) from exc
+    try:
+        async with httpx.AsyncClient(
+            timeout=settings.timeout_ms / 1000.0,
+            trust_env=False,
+            follow_redirects=False,
+        ) as client:
             response = await client.request(method, f"{base_url}{path}", headers=headers, json=payload)
             response.raise_for_status()
             data = {"ok": True} if response.status_code == 204 or not response.content else response.json()

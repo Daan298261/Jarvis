@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from ..agent.acp import ACP_WORKER, acp_status, handle_blocking_request, list_acp_sessions
@@ -18,8 +18,10 @@ from ..agent.coding_workers import (
 )
 from ..agent.escalation import get_escalation_package, list_escalation_packages
 from ..agent.worktrees import WorktreeError, get_coding_task, list_coding_tasks
+from ..auth import require_owner_private_key
+from ..coding.antigravity import AntigravityError, antigravity_status, apply_edit, generate_text, propose_edits
 from ..coding.catalog import probe_cursor_models
-from ..coding.routing import recommend_worker, recommendation_dict, workers_snapshot
+from ..coding.routing import resolve_coding_route, recommendation_dict, workers_snapshot
 from ..coding.usage import record_usage, usage_summary
 from ..config import load_settings
 from ..mcp_server import SERVER, jarvis_mcp_manifest
@@ -61,9 +63,34 @@ class UsageIn(BaseModel):
     estimated_cost_usd: float | None = None
 
 
+RuntimePolicy = Literal["local-only", "local-first", "best-result", "cost-optimized"]
+
+
 class RouteIn(BaseModel):
     prompt: str
     task_class: str = "software engineering"
+    runtime_policy: RuntimePolicy = "local-first"
+    model: str = "auto"
+
+
+class AntigravityTextIn(BaseModel):
+    prompt: str = Field(min_length=1, max_length=128000)
+    model: str = "auto"
+    runtime_policy: RuntimePolicy = "local-first"
+
+
+class AntigravityCodingIn(AntigravityTextIn):
+    task_id: str = Field(min_length=1, max_length=180)
+    files: list[str] = Field(default_factory=list, max_length=12)
+    new_files: list[str] = Field(default_factory=list, max_length=12)
+
+
+class AntigravityApplyIn(BaseModel):
+    task_id: str = Field(min_length=1, max_length=180)
+    path: str = Field(min_length=1, max_length=240)
+    before_sha256: str | None = Field(max_length=64)
+    content: str = Field(max_length=128000)
+    confirmed: bool = Field(default=False, strict=True)
 
 
 class StartCodingTaskIn(BaseModel):
@@ -98,7 +125,41 @@ async def coding_overview():
         "models": probe_cursor_models(settings),
         "usage": summary,
         "coding": settings.coding.model_dump(),
+        "antigravity": antigravity_status(settings),
     }
+
+
+@router.get("/antigravity")
+async def coding_antigravity_status():
+    return antigravity_status(load_settings())
+
+
+@router.post("/antigravity/generate", dependencies=[Depends(require_owner_private_key)])
+async def coding_antigravity_generate(body: AntigravityTextIn):
+    try:
+        return await generate_text(body.prompt, body.model, load_settings(), body.runtime_policy)
+    except AntigravityError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+
+
+@router.post("/antigravity/propose", dependencies=[Depends(require_owner_private_key)])
+async def coding_antigravity_propose(body: AntigravityCodingIn):
+    try:
+        return await propose_edits(
+            body.prompt, body.model, load_settings(),
+            task_id=body.task_id, files=body.files, new_files=body.new_files,
+            runtime_policy=body.runtime_policy,
+        )
+    except AntigravityError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+
+
+@router.post("/antigravity/apply", dependencies=[Depends(require_owner_private_key)])
+async def coding_antigravity_apply(body: AntigravityApplyIn):
+    try:
+        return await apply_edit(body.task_id, body.path, body.before_sha256, body.content, body.confirmed)
+    except AntigravityError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
 
 
 @router.get("/models")
@@ -125,7 +186,10 @@ async def add_coding_usage(body: UsageIn):
 
 @router.post("/route")
 async def coding_route(body: RouteIn):
-    rec = await recommend_worker(body.prompt, body.task_class)
+    try:
+        rec = await resolve_coding_route(body.prompt, body.task_class, body.model, body.runtime_policy)
+    except AntigravityError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
     return recommendation_dict(rec)
 
 

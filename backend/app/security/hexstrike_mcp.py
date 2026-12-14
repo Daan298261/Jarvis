@@ -143,8 +143,8 @@ async def register_hexstrike_mcp(
         transport = str(server.get("transport") or "stdio")
         try:
             status = await MCP.refresh(base + [server])
-        except Exception as exc:
-            last_error = str(exc)[:400]
+        except Exception:
+            last_error = "The local MCP service did not respond."
             status = {str(server.get("name")): f"error: {last_error}"}
             log.debug("HexStrike MCP refresh failed (%s)", transport, exc_info=True)
             continue

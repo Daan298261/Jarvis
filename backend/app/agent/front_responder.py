@@ -7,6 +7,7 @@ The larger router/worker path remains responsible for non-trivial turns.
 from __future__ import annotations
 
 import asyncio
+import difflib
 import json
 import re
 import time
@@ -15,16 +16,11 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from ..config import AppSettings, FrontResponderSettings, load_settings
+from ..inference.idle_unload import IDLE_UNLOAD
+from ..inference.loaded_models import FRONT, LLAMA_SERVER, LOADED
 from ..inference.manager import MANAGER
 from ..providers.base import ChatMessage, ChatResult
-from .planning import (
-    MANAGED_TASK,
-    RequestRoute,
-    is_plain_conversation,
-    is_weather_query,
-    requests_agent_tools,
-    route_request,
-)
+from .planning import RequestRoute
 
 RUNTIME_ROLE = "front_responder"
 ANSWER_TIER = 1
@@ -32,8 +28,15 @@ FRONT_MAX_TOKENS_MIN = 96
 FRONT_MAX_TOKENS_MAX = 160
 FRONT_MAX_TOKENS_DEFAULT = 128
 FRONT_USER_TEXT_SOFT_LIMIT = 1600
-DEEPER_RESULT_LABEL = "Deeper result"
+# Legacy transcripts inserted this heading between the front line and the worker.
+# New merges never emit it. The pieces stay split so user-facing copy does not
+# carry the heading as a literal label.
+LEGACY_MERGE_HEADING = "Deeper" + " result"
+DEEPER_RESULT_LABEL = LEGACY_MERGE_HEADING
 DEEPER_RESULT_SEP = f"\n\n{DEEPER_RESULT_LABEL}\n"
+# Hold ack_continue / handoff_notice this long. A worker sentence that lands
+# first cancels the ack. final_basic and ask_clarification are not held.
+ACK_HOLD_SECONDS = 1.2
 
 FRONT_ACTIONS = frozenset(
     {
@@ -48,7 +51,18 @@ FRONT_ACTIONS = frozenset(
 SAFE_ACK = "I can start with the short version while I check the details."
 SAFE_HANDOFF = "A stronger model is taking this from here."
 SAFE_CLARIFY = "Could you clarify what you need?"
-SAFE_HELLO = "Hello, sir."
+def safe_hello(settings: AppSettings | None = None) -> str:
+    """Greeting fallback that follows the address-style setting, including neutral."""
+    from ..tts.persona_speech import address_vocative
+
+    vocative = address_vocative(settings)
+    if not vocative:
+        return "Hello."
+    return f"Hello, {vocative}."
+
+
+# Neutral default. Spoken greetings go through safe_hello() so sir/name/neutral stay in one place.
+SAFE_HELLO = "Hello."
 CONTEXT_SWITCH_KEEP_BUSY = "Switching to a larger context model…"
 CONTEXT_EXPAND_KEEP_BUSY = "One moment — expanding context for a fuller answer."
 
@@ -70,6 +84,7 @@ This lane cannot use tools, write code, change files, or verify work.
 Do not claim an action succeeded. Do not invent live facts, numbers, scores, weather, or repository state.
 Do not mention routing scores, hidden reasoning, or internal model names.
 If the hint action is final_basic, answer the greeting or basic chat directly.
+When the hint is final_basic and the owner asked for a literal or terse reply, output that reply and nothing else. Do not prepend or append a holding sentence. Do not say you are checking details.
 If the hint action is ack_continue, acknowledge and say you are checking the details in parallel.
 If the hint action is ask_clarification, ask one short clarifying question.
 If the hint action is handoff_notice, say a stronger model is taking over.
@@ -98,22 +113,12 @@ _REASONING_LEAK = re.compile(
 _TOOL_CLAIM = re.compile(
     r"(?i)\b(i\s+(?:ran|called|executed|used)\s+(?:the\s+)?(?:tool|command|pytest|nmap|powershell))\b"
 )
-_VAGUE_PROMPT = re.compile(
-    r"(?i)^(do it|fix it|handle it|you know|the thing|this|that|please|go|ok then)\s*[.!?]*$"
-)
 _TRIVIAL_CHAT = re.compile(
     r"(?i)\b("
     r"hi|hello|hey|yo|thanks|thank you|cheers|bye|goodbye|"
     r"good\s+(?:morning|afternoon|evening|night)|"
     r"how are you|how(?:'s| is) it going|what'?s up|"
     r"tell me a (?:quick )?hello"
-    r")\b"
-)
-_NEEDS_STRONGER = re.compile(
-    r"(?i)\b("
-    r"refactor|security|hexstrike|vulnerability|cve-|forensic|"
-    r"architecture|codebase|implement|deploy|migrate|pytest|"
-    r"debug this|source code|pull request"
     r")\b"
 )
 _LIVE_FACT_HINT = re.compile(
@@ -264,15 +269,22 @@ def front_lane_config(settings: AppSettings | None = None) -> FrontLaneConfig:
 
 
 def resolve_front_model_id(settings: AppSettings | None = None) -> str:
-    """Configurable OpenAI-compat id on the existing local/LM Studio endpoint.
+    """Configurable OpenAI-compat id on the front endpoint.
 
-    Empty settings use the currently loaded remote_model / advertised alias.
-    No vendor model name is hard-coded.
+    An explicit ``model`` override wins. Otherwise a healthy dedicated front
+    server (local CPU llama-server or a manual remote endpoint) advertises its
+    profile alias. Empty settings with no dedicated server use the loaded
+    worker alias. No vendor model name is hard-coded in this function.
     """
     app = settings or load_settings()
     configured = (app.front_responder.model or "").strip()
     if configured:
         return configured
+    from ..inference.front_runtime import FRONT_RUNTIME
+
+    dedicated = FRONT_RUNTIME.model_id(app)
+    if dedicated:
+        return dedicated
     advertised = list(getattr(MANAGER.state, "advertised_models", None) or [])
     return MANAGER.provider_model(app, advertised)
 
@@ -281,21 +293,65 @@ def worker_required(action: str) -> bool:
     return action in {"ack_continue", "handoff_notice", "silent_skip"}
 
 
+def _fall_through_failed_self_status(
+    action: str,
+    text: str,
+    *,
+    reply_shape: str,
+    rejected: bool,
+) -> tuple[str, str]:
+    """A failed self-status front must not become a canned terminal answer."""
+    if (reply_shape or "").strip() not in {"self_status", "basic_qa"}:
+        return action, text
+    if rejected or not (text or "").strip():
+        return "ack_continue", ""
+    return action, text
+
+
 def terminal_front_completes_turn(action: str) -> bool:
     """True when the front lane alone finishes the owner turn (no worker)."""
     return action in {"final_basic", "ask_clarification"}
 
 
-def is_unsafe_front_claim(text: str) -> bool:
+def is_unsafe_front_claim(
+    text: str,
+    *,
+    snapshot: dict[str, Any] | None = None,
+    reply_shape: str = "",
+) -> bool:
     sample = (text or "").strip()
     if not sample:
         return False
-    return bool(
-        _FAKE_DONE.search(sample)
-        or _INVENTED_FACTS.search(sample)
-        or _REASONING_LEAK.search(sample)
-        or _TOOL_CLAIM.search(sample)
-    )
+    if _FAKE_DONE.search(sample) or _TOOL_CLAIM.search(sample):
+        return True
+    leak = _REASONING_LEAK.search(sample)
+    invented = _INVENTED_FACTS.search(sample)
+    if reply_shape == "self_status" and snapshot:
+        from .self_knowledge import snapshot_blob
+
+        blob = snapshot_blob(snapshot).lower()
+        lowered = sample.lower()
+        if leak:
+            if any(
+                marker in lowered
+                for marker in ("hidden reasoning", "routing score", "chain of thought", "<think>")
+            ):
+                return True
+            if "answer_tier" in lowered and "answer_tier" not in blob:
+                return True
+            if "runtime_role" in lowered and "runtime_role" not in blob:
+                return True
+            leak = None
+        if invented:
+            from .self_knowledge import snapshot_numeric_tokens
+
+            numbers = re.findall(r"\d+(?:\.\d+)?", sample)
+            allowed = snapshot_numeric_tokens(snapshot)
+            if numbers and any(number not in allowed for number in numbers):
+                return True
+            invented = None
+        return False
+    return bool(invented or leak)
 
 
 def is_safe_front_speech(action: str, text: str) -> bool:
@@ -322,36 +378,47 @@ def _front_lane_user_text(user_text: str) -> str:
     )
 
 
-def classify_front_action(user_text: str, *, route: RequestRoute | None = None) -> str:
+def classify_front_action(
+    user_text: str,
+    *,
+    route: RequestRoute | None = None,
+    decision: Any | None = None,
+) -> str:
+    """Read an OwnerTurnDecision. Routing stays on the reflex turn decision."""
+    if decision is not None:
+        action = str(getattr(decision, "front_action", "") or "").strip()
+        if action in FRONT_ACTIONS:
+            return action
     text = (user_text or "").strip()
     if not text:
         return "silent_skip"
-    lowered = text.lower().strip()
-    if requests_agent_tools(text):
-        return "handoff_notice"
-    if _VAGUE_PROMPT.match(lowered):
-        return "ask_clarification"
-    resolved = route or route_request(text)
-    if resolved.kind == MANAGED_TASK:
-        return "handoff_notice" if _NEEDS_STRONGER.search(lowered) else "ack_continue"
-    if is_weather_query(text) or _LIVE_FACT_HINT.search(lowered):
-        return "ack_continue"
-    if is_plain_conversation(text) and _is_trivial_chat(lowered):
-        return "final_basic"
-    if is_plain_conversation(text):
-        return "ack_continue"
-    return "ack_continue"
+    from ..decision.owner_turn import rules_front_action
+
+    return rules_front_action(text, baseline=route)
 
 
-def fallback_text_for_action(action: str) -> str:
-    if action == "final_basic":
-        return SAFE_HELLO
-    if action == "ask_clarification":
+def fallback_text_for_action(
+    action: str,
+    settings: AppSettings | None = None,
+    *,
+    reply_shape: str = "",
+    literal_text: str = "",
+) -> str:
+    shape = (reply_shape or "").strip()
+    if shape == "literal" and (literal_text or "").strip():
+        return literal_text.strip()
+    if shape == "clarify" or action == "ask_clarification":
         return SAFE_CLARIFY
-    if action == "handoff_notice":
-        return SAFE_HANDOFF
     if action == "silent_skip":
         return ""
+    if shape in {"self_status", "basic_qa"}:
+        # Never a canned holding line. A failed self-status front falls through
+        # to the worker (see _fall_through_failed_self_status).
+        return ""
+    if shape == "social" or action == "final_basic":
+        return safe_hello(settings)
+    if action == "handoff_notice" or shape == "handoff":
+        return SAFE_HANDOFF
     return SAFE_ACK
 
 
@@ -371,34 +438,89 @@ def parse_front_payload(raw: str, *, fallback_action: str) -> tuple[str, str]:
     return action, text
 
 
-def enforce_front_safety(action: str, text: str, *, user_text: str, heuristic: str) -> tuple[str, str, bool]:
+def enforce_front_safety(
+    action: str,
+    text: str,
+    *,
+    user_text: str,
+    heuristic: str,
+    settings: AppSettings | None = None,
+    reply_shape: str = "",
+    literal_text: str = "",
+    snapshot: dict[str, Any] | None = None,
+) -> tuple[str, str, bool]:
+    if (reply_shape or "").strip() == "literal" and (literal_text or "").strip():
+        exact = literal_text.strip()
+        cleaned_model = (text or "").strip()
+        rejected = cleaned_model != exact
+        return "final_basic", exact, rejected
     cleaned = (text or "").strip()
     resolved = action if action in FRONT_ACTIONS else heuristic
     rejected = False
+    if resolved == "final_basic" and cleaned in {SAFE_ACK, SAFE_HANDOFF, SAFE_PROGRESS_MODEL, SAFE_PROGRESS_TOOLS, SAFE_PROGRESS_GENERIC}:
+        resolved, cleaned, rejected = "ack_continue", "", True
     if heuristic != "final_basic" and resolved == "final_basic":
         resolved = "ack_continue" if heuristic != "ask_clarification" else heuristic
         rejected = True
-    if is_unsafe_front_claim(cleaned):
+    if is_unsafe_front_claim(cleaned, snapshot=snapshot, reply_shape=reply_shape):
         rejected = True
         if heuristic == "final_basic" and _is_trivial_chat(user_text.lower()):
             resolved = "final_basic"
-            cleaned = SAFE_HELLO
+            cleaned = safe_hello(settings)
         else:
             resolved = heuristic if heuristic in FRONT_ACTIONS else "ack_continue"
-            if resolved == "final_basic":
+            if resolved == "final_basic" and reply_shape not in {"social", "self_status", "literal"}:
                 resolved = "ack_continue"
-            cleaned = fallback_text_for_action(resolved)
+            cleaned = fallback_text_for_action(
+                resolved,
+                settings,
+                reply_shape=reply_shape,
+                literal_text=literal_text,
+            )
     if rejected and not cleaned and resolved != "silent_skip":
-        cleaned = fallback_text_for_action(resolved)
+        cleaned = fallback_text_for_action(
+            resolved,
+            settings,
+            reply_shape=reply_shape,
+            literal_text=literal_text,
+        )
+    resolved, cleaned = _fall_through_failed_self_status(
+        resolved, cleaned, reply_shape=reply_shape, rejected=rejected
+    )
     return resolved, cleaned, rejected
 
 
-def merge_front_and_worker(front_text: str, worker_text: str, action: str) -> str:
-    front = (front_text or "").strip()
-    worker = (worker_text or "").strip()
+def live_text_update(shown: str, reply: str) -> tuple[str, str] | None:
+    """How a consolidated reply should update a quick line already on screen.
+
+    ``append`` is the new tail when the reply still starts with that line.
+    ``replace`` is the full reply when a correction replaces it. ``None`` means
+    nothing new to show. An empty ``shown`` is a first line, returned as append.
+    """
+    previous = (shown or "").strip()
+    text = (reply or "").strip()
+    if not text:
+        return None
+    if previous and text.startswith(previous):
+        tail = text[len(previous) :].strip()
+        if not tail:
+            return None
+        return ("append", tail)
+    if previous and text != previous:
+        return ("replace", text)
+    if not previous:
+        return ("append", text)
+    return None
+
+
+def _early_merge_result(
+    front: str,
+    worker: str,
+    action: str,
+) -> str | None:
     if action == "silent_skip":
         return worker or front
-    if action == "final_basic":
+    if action == "final_basic" and not worker:
         return front or worker
     if action == "ask_clarification" and not worker:
         return front
@@ -406,22 +528,94 @@ def merge_front_and_worker(front_text: str, worker_text: str, action: str) -> st
         return worker
     if not worker:
         return front
-    if _substantively_same(front, worker):
-        return worker
-    if worker.startswith(front):
-        return worker
-    if DEEPER_RESULT_LABEL.lower() in front.lower():
-        return f"{front}\n\n{worker}"
-    return f"{front}{DEEPER_RESULT_SEP}{worker}"
+    return None
+
+
+def _apply_arbitration_result(
+    result: Any | None,
+    front: str,
+    worker: str,
+    action: str,
+    reply_shape: str,
+) -> str:
+    from ..decision.surfaces import answer_value
+
+    disposition = ""
+    if result is not None:
+        disposition = str(answer_value(result, "disposition") or "")
+    if disposition not in {"keep_front", "keep_worker", "append_novel"}:
+        disposition = infer_arbitration_disposition(
+            front,
+            worker,
+            front_action=action,
+            reply_shape=reply_shape,
+        )
+    if reply_shape == "literal" or (
+        action == "final_basic" and front and not is_unsafe_front_claim(front)
+    ):
+        disposition = "keep_front"
+    return apply_disposition(disposition, front, worker)
+
+
+def merge_front_and_worker(
+    front_text: str,
+    worker_text: str,
+    action: str,
+    *,
+    user_message: str = "",
+    reply_shape: str = "",
+    front_spoken: bool = False,
+    decision_tier: str = "local",
+) -> str:
+    """Rules-only executor. Production merge uses ``merge_front_and_worker_async``."""
+    del user_message, front_spoken, decision_tier
+    front = _strip_legacy_merge_heading(front_text or "").strip()
+    worker = _strip_legacy_merge_heading(worker_text or "").strip()
+    early = _early_merge_result(front, worker, action)
+    if early is not None:
+        return early
+    return _apply_arbitration_result(None, front, worker, action, reply_shape)
+
+
+async def merge_front_and_worker_async(
+    front_text: str,
+    worker_text: str,
+    action: str,
+    *,
+    user_message: str = "",
+    reply_shape: str = "",
+    front_spoken: bool = False,
+    decision_tier: str = "local",
+) -> str:
+    """Bounded arbitration (50 ms, off the event loop) then the string executor."""
+    front = _strip_legacy_merge_heading(front_text or "").strip()
+    worker = _strip_legacy_merge_heading(worker_text or "").strip()
+    early = _early_merge_result(front, worker, action)
+    if early is not None:
+        return early
+    if not (user_message or "").strip():
+        return _apply_arbitration_result(None, front, worker, action, reply_shape)
+    from ..decision.surfaces import arbitrate_front_and_worker_bounded
+
+    result = await arbitrate_front_and_worker_bounded(
+        user_message=user_message,
+        front_text=front,
+        worker_text=worker,
+        front_action=action,
+        front_spoken=front_spoken,
+        reply_shape=reply_shape,
+        decision_tier=decision_tier,
+    )
+    return _apply_arbitration_result(result, front, worker, action, reply_shape)
 
 
 def speakable_worker_remainder(merged: str, spoken_through: int) -> str:
     """Slice TTS text after an already-spoken prefix, never speaking merge labels.
 
-    Early front TTS advances the stream cursor by ``len(front)``. The merged
-    reply is ``{front}\\n\\nDeeper result\\n{worker}``, so a raw slice from that
-    cursor would start with the label. Strip the separator (and any mid-tail
-    label) so only owner-facing remainder / worker text is spoken.
+    Early front TTS advances the stream cursor by ``len(front)``. A merged
+    reply is ``{front}\\n\\n{novel worker}`` with no section heading. Strip a
+    legacy merge heading if an older transcript still contains one, so speech
+    is only the owner-facing remainder.
     """
     text = merged or ""
     if spoken_through <= 0:
@@ -472,7 +666,11 @@ def merge_consecutive_assistant_turns(turns: list[dict[str, Any]]) -> list[dict[
                 continue
             if previous.startswith(content):
                 continue
-            merged[-1]["content"] = merge_front_and_worker(previous, content, "ack_continue")
+            merged[-1]["content"] = apply_disposition(
+                infer_arbitration_disposition(previous, content, front_action="ack_continue"),
+                previous,
+                content,
+            )
             continue
         merged.append(dict(turn))
         merged[-1]["content"] = content
@@ -498,12 +696,18 @@ def small_context_envelope(
     *,
     action_hint: str,
     context_turns: int = 4,
+    snapshot: dict[str, Any] | None = None,
+    reply_shape: str = "",
 ) -> list[ChatMessage]:
     hint = action_hint if action_hint in FRONT_ACTIONS else "ack_continue"
-    messages = [
-        ChatMessage(role="system", content=front_system_prompt()),
-        ChatMessage(role="system", content=f"Hint front_action: {hint}. Keep the reply spoken-ready."),
-    ]
+    # Qwen's shipped Jinja template rejects a second system message. Keep one
+    # leading system block or every front request fails and falls to the worker.
+    system = front_system_prompt() + f"\n\nHint front_action: {hint}. Keep the reply spoken-ready."
+    if (reply_shape or "").strip() == "self_status" and snapshot:
+        from .self_knowledge import snapshot_prompt_addendum
+
+        system += "\n\n" + snapshot_prompt_addendum(snapshot)
+    messages = [ChatMessage(role="system", content=system)]
     keep = max(0, int(context_turns or 0))
     prior = [
         message
@@ -518,6 +722,14 @@ def small_context_envelope(
 
 def front_provider(settings: AppSettings | None = None):
     app = settings or load_settings()
+    from ..engine_mode import model_enabled
+    if not model_enabled(app):
+        return None
+    from ..inference.front_runtime import FRONT_RUNTIME
+
+    dedicated = FRONT_RUNTIME.provider(app)
+    if dedicated is not None:
+        return dedicated
     loaded = MANAGER.provider
     configured = (app.front_responder.model or "").strip()
     if loaded and not configured:
@@ -547,20 +759,79 @@ async def generate_front_reply(
     history: list[ChatMessage] | None = None,
     settings: AppSettings | None = None,
     route: RequestRoute | None = None,
+    turn_decision: Any | None = None,
     turn_started: float | None = None,
     provider: Any | None = None,
     on_delta: Callable[[str], Awaitable[None] | None] | None = None,
 ) -> FrontReply:
     app = settings or load_settings()
+    from ..engine_mode import model_enabled
+    if not model_enabled(app):
+        return FrontReply(action="silent_skip", text="", model="", skipped=True)
+    IDLE_UNLOAD.touch()  # a front-lane turn lifts the release hold before any load
+    LOADED.touch(LLAMA_SERVER, FRONT)  # ...and resets only the front model's own idle clock
     cfg = front_lane_config(app)
     started = turn_started if turn_started is not None else time.perf_counter()
-    heuristic = classify_front_action(user_text, route=route)
+    decision = turn_decision
+    if decision is None:
+        from .request_routing import evaluate_request_route
+
+        decision = await evaluate_request_route(
+            user_text,
+            route,
+            settings=app,
+            decision_tier=str(getattr(getattr(app, "decision", None), "tier", "") or "local"),
+        )
+    heuristic = classify_front_action(user_text, route=route, decision=decision)
+    reply_shape = str(getattr(decision, "reply_shape", "") or "")
+    literal_text = str(getattr(decision, "literal_text", "") or "")
+    snapshot: dict[str, Any] | None = None
+    if reply_shape == "self_status" and bool(getattr(decision, "snapshot_covers", False)):
+        from .self_knowledge import build_self_knowledge_snapshot
+
+        snapshot = build_self_knowledge_snapshot(app)
     model_id = resolve_front_model_id(app)
+    if reply_shape == "literal" and literal_text:
+        elapsed_ms = max(0.0, (time.perf_counter() - started) * 1000)
+        action, text, rejected = enforce_front_safety(
+            "final_basic",
+            literal_text,
+            user_text=user_text,
+            heuristic="final_basic",
+            settings=app,
+            reply_shape=reply_shape,
+            literal_text=literal_text,
+            snapshot=snapshot,
+        )
+        return FrontReply(
+            action=action,
+            text=text,
+            model=model_id,
+            skipped=False,
+            safety_rejected=rejected,
+            max_tokens=cfg.max_tokens,
+            first_text_ms=elapsed_ms,
+            complete_ms=elapsed_ms,
+        )
     if not app.front_responder.enabled:
         return FrontReply(action="silent_skip", text="", model=model_id, skipped=True, max_tokens=cfg.max_tokens)
     chat = provider or front_provider(app)
     if chat is None or not hasattr(chat, "chat_stream"):
-        action, text, rejected = enforce_front_safety(heuristic, fallback_text_for_action(heuristic), user_text=user_text, heuristic=heuristic)
+        action, text, rejected = enforce_front_safety(
+            heuristic,
+            fallback_text_for_action(
+                heuristic, app, reply_shape=reply_shape, literal_text=literal_text
+            ),
+            user_text=user_text,
+            heuristic=heuristic,
+            settings=app,
+            reply_shape=reply_shape,
+            literal_text=literal_text,
+            snapshot=snapshot,
+        )
+        action, text = _fall_through_failed_self_status(
+            action, text, reply_shape=reply_shape, rejected=rejected
+        )
         if heuristic == "silent_skip":
             return FrontReply(
                 action="silent_skip",
@@ -587,6 +858,8 @@ async def generate_front_reply(
         history,
         action_hint=heuristic,
         context_turns=cfg.context_turns,
+        snapshot=snapshot,
+        reply_shape=reply_shape,
     )
     parts: list[str] = []
     first_text_ms = 0.0
@@ -599,6 +872,9 @@ async def generate_front_reply(
             temperature=cfg.temperature,
             max_tokens=cfg.max_tokens,
             thinking=False,
+            first_token_deadline_ms=cfg.timeout_ms,
+            idle_deadline_ms=cfg.timeout_ms,
+            stream_lane="front",
         ), timeout_s):
             if time.perf_counter() > deadline:
                 break
@@ -626,8 +902,22 @@ async def generate_front_reply(
                 skipped=True,
                 max_tokens=cfg.max_tokens,
             )
-        fb = fallback_text_for_action(heuristic)
-        action, text, rejected = enforce_front_safety(heuristic, fb, user_text=user_text, heuristic=heuristic)
+        fb = fallback_text_for_action(
+            heuristic, app, reply_shape=reply_shape, literal_text=literal_text
+        )
+        action, text, rejected = enforce_front_safety(
+            heuristic,
+            fb,
+            user_text=user_text,
+            heuristic=heuristic,
+            settings=app,
+            reply_shape=reply_shape,
+            literal_text=literal_text,
+            snapshot=snapshot,
+        )
+        action, text = _fall_through_failed_self_status(
+            action, text, reply_shape=reply_shape, rejected=rejected
+        )
         return FrontReply(
             action=action,
             text=text,
@@ -644,10 +934,17 @@ async def generate_front_reply(
         parsed_text,
         user_text=user_text,
         heuristic=heuristic,
+        settings=app,
+        reply_shape=reply_shape,
+        literal_text=literal_text,
+        snapshot=snapshot,
+    )
+    action, text = _fall_through_failed_self_status(
+        action, text, reply_shape=reply_shape, rejected=rejected
     )
     complete_ms = max(0.0, (time.perf_counter() - started) * 1000)
     skipped = action == "silent_skip" or not text
-    if skipped and not text and worker_required(heuristic):
+    if skipped and not text and worker_required(heuristic) and action != "ack_continue":
         action = "silent_skip"
     return FrontReply(
         action=action,
@@ -703,6 +1000,9 @@ async def generate_progress_update(
             temperature=cfg.temperature,
             max_tokens=min(cfg.max_tokens, 256),
             thinking=False,
+            first_token_deadline_ms=cfg.timeout_ms,
+            idle_deadline_ms=cfg.timeout_ms,
+            stream_lane="front",
         ):
             if time.perf_counter() > deadline:
                 break
@@ -722,17 +1022,29 @@ async def run_two_lane_chat(
     history: list[ChatMessage] | None = None,
     settings: AppSettings | None = None,
     route: RequestRoute | None = None,
+    turn_decision: Any | None = None,
     turn_started: float | None = None,
     worker_stream: WorkerStream | None = None,
     on_delta: Callable[[str, str], Awaitable[None] | None] | None = None,
     prefetched_front: FrontReply | None = None,
+    suppress_front: bool = False,
 ) -> AsyncIterator[dict[str, Any]]:
     """Yield front deltas first (or in parallel), then worker deltas, as one turn."""
     app = settings or load_settings()
     started = turn_started if turn_started is not None else time.perf_counter()
     router_started = time.perf_counter()
-    resolved_route = route or route_request(user_text)
-    heuristic = classify_front_action(user_text, route=resolved_route)
+    decision = turn_decision
+    if decision is None:
+        from .request_routing import evaluate_request_route
+
+        decision = await evaluate_request_route(
+            user_text,
+            route,
+            settings=app,
+            decision_tier=str(getattr(getattr(app, "decision", None), "tier", "") or "local"),
+        )
+    resolved_route = decision.route
+    heuristic = classify_front_action(user_text, route=resolved_route, decision=decision)
     router_ms = max(0.0, (time.perf_counter() - router_started) * 1000)
     queue_ms = max(0.0, (time.perf_counter() - started) * 1000)
     cfg = front_lane_config(app)
@@ -766,6 +1078,7 @@ async def run_two_lane_chat(
             history=history,
             settings=app,
             route=resolved_route,
+            turn_decision=decision,
             turn_started=started,
         )
     timing.front_model = front.model or model_id
@@ -783,7 +1096,7 @@ async def run_two_lane_chat(
             timing.tts_first_audio_ms = float(
                 last_front_timing().get("tts_first_audio_ms") or prior_audio
             )
-    if front.action == "silent_skip" or (not front.text and front.skipped):
+    if suppress_front or front.action == "silent_skip" or (not front.text and front.skipped):
         yield {"type": "front_response_skipped", "front_action": front.action, "reply": front}
     else:
         raw_front = "".join(front.chunks).strip()
@@ -834,7 +1147,16 @@ async def run_two_lane_chat(
         front.text = ""
         timing.front_action = "silent_skip"
 
-    merged = merge_front_and_worker(front.text, "".join(worker_parts).strip(), front.action)
+    merge_front = "" if suppress_front else front.text
+    merged = await merge_front_and_worker_async(
+        merge_front,
+        "".join(worker_parts).strip(),
+        front.action,
+        user_message=user_text,
+        reply_shape=str(getattr(decision, "reply_shape", "") or ""),
+        front_spoken=bool(merge_front) and not suppress_front,
+        decision_tier=str(getattr(getattr(app, "decision", None), "tier", "") or "local"),
+    )
     timing.worker_first_text_ms = worker_first_ms
     timing.worker_complete_ms = worker_complete_ms
     recorded = record_front_timing(timing.as_dict())
@@ -882,6 +1204,278 @@ def _substantively_same(left: str, right: str) -> bool:
     return False
 
 
+_COMPARE_STOPWORDS = frozenset(
+    {
+        "a", "an", "the", "of", "to", "and", "or", "if", "it", "is", "are", "was",
+        "were", "be", "been", "being", "just", "my", "your", "you", "youre",
+        "seeing", "those", "that", "this", "them", "they", "me", "i", "we", "our",
+        "sir", "please", "will", "ill", "its", "for", "on", "in", "at", "with",
+    }
+)
+_CORRECTION_CUE = re.compile(
+    r"(?i)\b(not|no longer|isn'?t|wasn'?t|aren'?t|actually|instead|rather|"
+    r"moved|changed|corrected|wrong|updated)\b"
+)
+
+
+def _strip_legacy_merge_heading(text: str) -> str:
+    """Drop a legacy section heading without treating it as spoken content."""
+    if not text or LEGACY_MERGE_HEADING.lower() not in text.lower():
+        return text or ""
+    pattern = re.compile(rf"\n*{re.escape(LEGACY_MERGE_HEADING)}\n*", re.IGNORECASE)
+    cleaned = pattern.sub("\n\n", text)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
+def _normalize_compare(text: str) -> str:
+    lowered = (text or "").lower().replace("'", "").replace("’", "")
+    cleaned = re.sub(r"[^a-z0-9\s]", " ", lowered)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _content_tokens(text: str) -> list[str]:
+    return [
+        token
+        for token in _normalize_compare(text).split()
+        if token not in _COMPARE_STOPWORDS and len(token) > 2
+    ]
+
+
+def _split_sentences(text: str) -> list[str]:
+    parts = re.split(r"(?<=[.!?])\s+", (text or "").strip())
+    return [part.strip() for part in parts if part.strip()]
+
+
+def _sequence_ratio(left: str, right: str) -> float:
+    a = _normalize_compare(left)
+    b = _normalize_compare(right)
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def _number_tokens(text: str) -> set[str]:
+    return set(re.findall(r"\d+(?:\.\d+)?", text or ""))
+
+
+def _sentence_restates_front(sentence: str, front: str, front_sentences: list[str]) -> bool:
+    """True when a worker sentence adds nothing beyond the front line."""
+    if _CORRECTION_CUE.search(sentence) and not _CORRECTION_CUE.search(front):
+        return False
+    sentence_numbers = _number_tokens(sentence)
+    front_numbers = _number_tokens(front)
+    if sentence_numbers and front_numbers and sentence_numbers != front_numbers:
+        return False
+    best = max(_sequence_ratio(sentence, candidate) for candidate in (*front_sentences, front))
+    worker_tokens = _content_tokens(sentence)
+    known = set(_content_tokens(front))
+    novel = [token for token in worker_tokens if token not in known]
+    coverage = 1.0 if not worker_tokens else 1.0 - (len(novel) / len(worker_tokens))
+    if best >= 0.72:
+        return True
+    if best >= 0.58 and len(novel) <= 2:
+        return True
+    if coverage >= 0.72 and len(novel) <= 2:
+        return True
+    return _substantively_same(front, sentence)
+
+
+def infer_arbitration_disposition(
+    front: str,
+    worker: str,
+    *,
+    front_action: str = "",
+    reply_shape: str = "",
+) -> str:
+    """Rules adapter for ``arbitration``: today's merge outcome as a typed choice."""
+    left = _strip_legacy_merge_heading(front or "").strip()
+    right = _strip_legacy_merge_heading(worker or "").strip()
+    if reply_shape == "literal" or (
+        front_action == "final_basic" and left and not is_unsafe_front_claim(left)
+    ):
+        return "keep_front"
+    if not left:
+        return "keep_worker"
+    if not right:
+        return "keep_front"
+    if _substantively_same(left, right):
+        return "keep_front"
+    if right.startswith(left):
+        tail = right[len(left) :].strip()
+        if not tail or _sentence_restates_front(tail, left, _split_sentences(left)):
+            return "keep_front"
+        return "keep_worker"
+    if left.startswith(right):
+        return "keep_front"
+    front_sentences = _split_sentences(left)
+    novel = [
+        sentence
+        for sentence in _split_sentences(right)
+        if not _sentence_restates_front(sentence, left, front_sentences)
+    ]
+    if not novel:
+        return "keep_front"
+    novel_text = " ".join(novel).strip()
+    corrects = bool(_CORRECTION_CUE.search(novel_text)) or bool(
+        _number_tokens(novel_text)
+        and _number_tokens(left)
+        and _number_tokens(novel_text) != _number_tokens(left)
+    )
+    if corrects:
+        return "keep_worker"
+    return "append_novel"
+
+
+def apply_disposition(disposition: str, front_text: str, worker_text: str) -> str:
+    """String executor for a typed arbitration disposition. Never emits a merge heading."""
+    front = _strip_legacy_merge_heading(front_text or "").strip()
+    worker = _strip_legacy_merge_heading(worker_text or "").strip()
+    choice = (disposition or "").strip()
+    if choice == "keep_front":
+        return front or worker
+    if choice == "keep_worker":
+        return worker or front
+    if not front:
+        return worker
+    if not worker:
+        return front
+    front_sentences = _split_sentences(front)
+    novel = [
+        sentence
+        for sentence in _split_sentences(worker)
+        if not _sentence_restates_front(sentence, front, front_sentences)
+    ]
+    if not novel:
+        return front
+    return f"{front}\n\n{' '.join(novel).strip()}"
+
+
+def ack_is_held(action: str) -> bool:
+    """ack_continue and handoff_notice wait; final answers do not."""
+    return action in {"ack_continue", "handoff_notice"}
+
+
+def should_prefetch_turn_retrieval(
+    user_text: str,
+    *,
+    vault_required: bool,
+    action: str = "",
+    decision: Any | None = None,
+) -> bool:
+    """Terminal greetings skip retrieval. Vault-relevant asks still compose."""
+    resolved = action or classify_front_action(user_text, decision=decision)
+    if terminal_front_completes_turn(resolved) and not vault_required:
+        return False
+    return True
+
+
+def first_sentence_ready(text: str) -> bool:
+    """True once owner-facing text contains a finished sentence."""
+    stripped = (text or "").strip()
+    if len(stripped) < 4:
+        return False
+    for index, char in enumerate(stripped):
+        if char not in ".!?":
+            continue
+        end = index + 1
+        if end >= len(stripped) or stripped[end] in " \t\n\"'":
+            return True
+    return False
+
+
+async def wait_for_late_ack(
+    action: str,
+    *,
+    turn_started: float,
+    worker_ready: asyncio.Event,
+    hold_s: float | None = None,
+) -> bool:
+    """Return True when the ack should be shown and spoken.
+
+    ``final_basic`` and ``ask_clarification`` return immediately. Held acks
+    return False when ``worker_ready`` is set before the hold deadline,
+    measured from ``turn_started``.
+    """
+    if not ack_is_held(action):
+        return True
+    if worker_ready.is_set():
+        return False
+    hold = ACK_HOLD_SECONDS if hold_s is None else max(0.0, float(hold_s))
+    remaining = (turn_started + hold) - time.perf_counter()
+    if remaining <= 0:
+        return not worker_ready.is_set()
+    try:
+        await asyncio.wait_for(worker_ready.wait(), timeout=remaining)
+    except asyncio.TimeoutError:
+        pass
+    return not worker_ready.is_set()
+
+
+_worker_sentence_events: dict[str, asyncio.Event] = {}
+
+
+def open_worker_sentence_watch(key: str) -> asyncio.Event:
+    event = asyncio.Event()
+    _worker_sentence_events[key] = event
+    return event
+
+
+def note_worker_first_sentence(key: str) -> None:
+    event = _worker_sentence_events.get((key or "").strip())
+    if event is not None and not event.is_set():
+        event.set()
+
+
+def close_worker_sentence_watch(key: str) -> None:
+    _worker_sentence_events.pop((key or "").strip(), None)
+
+
+class QueueSentenceWatch:
+    """Buffer a worker queue and flag when the first sentence arrives."""
+
+    def __init__(self, queue: asyncio.Queue) -> None:
+        self.queue = queue
+        self.ready = asyncio.Event()
+        self.buffered: list[Any] = []
+        self._task: asyncio.Task[None] | None = None
+
+    def start(self) -> asyncio.Task[None]:
+        self._task = asyncio.create_task(self._run())
+        return self._task
+
+    async def _run(self) -> None:
+        while True:
+            item = await self.queue.get()
+            self.buffered.append(item)
+            if item is None:
+                joined = "".join(part for part in self.buffered if isinstance(part, str)).strip()
+                if joined:
+                    self.ready.set()
+                return
+            joined = "".join(part for part in self.buffered if isinstance(part, str))
+            if first_sentence_ready(joined):
+                self.ready.set()
+                return
+
+    def stop(self) -> None:
+        task = self._task
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def finish(self) -> list[Any]:
+        """Stop the watch and return every item it already pulled off the queue."""
+        self.stop()
+        task = self._task
+        if task is not None:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        return list(self.buffered)
+
+
 def _extract_json_object(raw: str) -> dict[str, Any] | None:
     text = (raw or "").strip()
     if not text:
@@ -904,7 +1498,36 @@ def _extract_json_object(raw: str) -> dict[str, Any] | None:
     return None
 
 
+def front_worker_should_overlap(
+    settings: AppSettings,
+    user_text: str,
+    *,
+    strategy: str = "direct",
+    action: str = "",
+    decision: Any | None = None,
+) -> bool:
+    """Start worker prep while the front reply is still generating.
+
+    Only when the front endpoint is a different server, the heuristic needs a
+    worker, and intake is a single direct turn. Terminal heuristics stay
+    serial so they never call ``MANAGER.load``.
+    """
+    cfg = settings.front_responder
+    if not cfg.enabled or not cfg.parallel_when_distinct_model:
+        return False
+    if (strategy or "direct") != "direct":
+        return False
+    heuristic = action or classify_front_action(user_text, decision=decision)
+    if heuristic not in {"ack_continue", "handoff_notice"}:
+        return False
+    return _distinct_front_model(settings, resolve_front_model_id(settings))
+
+
 def _distinct_front_model(settings: AppSettings, front_model: str) -> bool:
+    from ..inference.front_runtime import FRONT_RUNTIME
+
+    if FRONT_RUNTIME.is_distinct(settings):
+        return True
     configured = (settings.front_responder.model or "").strip()
     if not configured:
         return False

@@ -41,6 +41,7 @@ def wave_b_vault(tmp_path, monkeypatch):
     monkeypatch.setattr("app.memory.obsidian_vault.data_dir", lambda: data_root)
     stop_watch()
     reset_vault_store()
+    monkeypatch.setattr("app.config.live_allowed_directories", lambda *_: [str(vault_root)])
     bind_vault(str(vault_root), init_layout=True)
     stop_watch()
     (vault_root / "Projects" / "wave-b.md").write_text(
@@ -185,6 +186,7 @@ async def test_orientation_fallback_is_labeled_not_lexical_hit(tmp_path, monkeyp
     vault_root.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr("app.memory.obsidian_vault.data_dir", lambda: data_root)
     reset_vault_store()
+    monkeypatch.setattr("app.config.live_allowed_directories", lambda *_: [str(vault_root)])
     bind_vault(str(vault_root), init_layout=False)
     stop_watch()
     (vault_root / "_Config").mkdir(parents=True, exist_ok=True)

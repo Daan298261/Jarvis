@@ -40,6 +40,7 @@ def vault_project_graph(tmp_path, monkeypatch):
     monkeypatch.setattr("app.memory.obsidian_vault.data_dir", lambda: data_root)
     stop_watch()
     reset_vault_store()
+    monkeypatch.setattr("app.config.live_allowed_directories", lambda *_: [str(vault_root)])
     bind_vault(str(vault_root), init_layout=True)
     stop_watch()  # avoid watch-thread races in unit tests
     (vault_root / "Decoy.md").write_text(

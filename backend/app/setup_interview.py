@@ -25,7 +25,7 @@ LM_STUDIO_APP_GB = 2.0
 QUESTIONS: tuple[dict[str, Any], ...] = (
     {
         "id": "use",
-        "question": "What do you mainly want Jarvis to do?",
+        "question": "What do you mainly want ANZU to do?",
         "help": "A short answer is enough. For example: coding, everyday automation, research and writing, security monitoring, or a bit of everything.",
         "choices": ["Everyday assistant", "Coding", "Research / writing", "Security / monitoring", "A bit of everything"],
     },
@@ -37,13 +37,13 @@ QUESTIONS: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "resources",
-        "question": "How much of this computer may Jarvis use while you are using it?",
-        "help": "Jarvis still respects the hardware limits it detects.",
+        "question": "How much of this computer may ANZU use while you are using it?",
+        "help": "ANZU still respects the hardware limits it detects.",
         "choices": ["Light (~25%)", "Balanced (~50%)", "Aggressive (~80%)", "Maximum when needed"],
     },
     {
         "id": "voice",
-        "question": "Do you want to use voice with Jarvis?",
+        "question": "Do you want to use voice with ANZU?",
         "help": "You can change this later. Speech input during setup is optional either way.",
         "choices": ["Yes", "No"],
     },
@@ -120,7 +120,77 @@ MODEL_MANIFEST: dict[str, dict[str, Any]] = {
         "why": "Optional offensive-security specialist for explicitly authorized assessments.",
         "limitations": "Never auto-enabled. Requires red-team on the license package with law enforcement, plus case reference and human confirmation per routing policy.",
     },
+    "front_2b": {
+        "id": "front_2b",
+        "label": "Faster · Qwen3.5 2B",
+        "role": "Front lane",
+        "repo": "unsloth/Qwen3.5-2B-GGUF",
+        "include": "Qwen3.5-2B-Q4_K_M.gguf",
+        "relative_dir": "Qwen3.5-2B-GGUF",
+        "filename": "Qwen3.5-2B-Q4_K_M.gguf",
+        "downloadable": True,
+        "bundled": True,
+        "estimated_disk_gb": 1.6,
+        "why": "Default front model, included with Jarvis. Short acknowledgements on CPU, no GPU memory.",
+        "limitations": "Interprets and hands off. It is not the worker that answers hard questions.",
+    },
+    "front_4b": {
+        "id": "front_4b",
+        "label": "Smarter · Qwen3.5 4B",
+        "role": "Front lane",
+        "repo": "unsloth/Qwen3.5-4B-GGUF",
+        "include": "Qwen3.5-4B-Q4_K_M.gguf",
+        "relative_dir": "Qwen3.5-4B-GGUF",
+        "filename": "Qwen3.5-4B-Q4_K_M.gguf",
+        "downloadable": True,
+        "bundled": False,
+        "estimated_disk_gb": 2.8,
+        "why": "Optional front model on the GPU when VRAM remains beside the worker and voice.",
+        "limitations": "Starts only when the VRAM fit check passes. Otherwise Jarvis stays on the 2B CPU front model.",
+    },
 }
+
+STUDIO_MANIFEST: dict[str, dict[str, Any]] = {
+    "blackgrid_comfyui": {
+        "id": "blackgrid_comfyui",
+        "label": "BlackGrid · ComfyUI runtime",
+        "role": "Multimedia sidecar",
+        "downloadable": True,
+        "bundled": False,
+        "estimated_disk_gb": 2.5,
+        "why": "Local node-graph runtime for BlackGrid Multimedia Studio.",
+        "limitations": "Requires Git and Python; GPU strongly recommended for generation.",
+    },
+    "hr_endless_sampler": {
+        "id": "hr_endless_sampler",
+        "label": "HR Endless Sampler (MiniMax H3)",
+        "role": "Primary long-form video engine",
+        "downloadable": True,
+        "bundled": False,
+        "estimated_disk_gb": 0.2,
+        "why": "Chunked ComfyUI sampler for unlimited-length MiniMax H3 video with Gemma4 chunk prompts.",
+        "limitations": "Requires ComfyUI, MiniMax H3 weights, and sufficient VRAM per chunk_frames setting.",
+    },
+    "minimax_h3_weights": {
+        "id": "minimax_h3_weights",
+        "label": "MiniMax H3 model weights",
+        "role": "Video diffusion stack",
+        "downloadable": True,
+        "bundled": False,
+        "estimated_disk_gb": 45.0,
+        "why": "Reference-to-video weights for HR Endless Sampler workflows.",
+        "limitations": "Download from Hugging Face Comfy-Org/MiniMax-H3 into ComfyUI models folders.",
+    },
+}
+
+
+def _studio_row(studio_id: str, *, status: str, selected: bool, reason: str = "") -> dict[str, Any]:
+    row = dict(STUDIO_MANIFEST[studio_id])
+    row["status"] = status
+    row["selected"] = selected
+    if reason:
+        row["reason"] = reason
+    return row
 
 
 def interview_questions() -> list[dict[str, Any]]:
@@ -139,6 +209,7 @@ def _normalize_use(value: Any) -> list[str]:
         "research": ("research", "write", "writing", "book", "document", "analyse", "analyze"),
         "security": ("security", "cyber", "soc", "blue team", "red team", "pentest", "monitor"),
         "assistant": ("assistant", "automation", "everyday", "general", "personal", "home"),
+        "multimedia": ("multimedia", "video", "creative", "comfy", "blackgrid", "studio", "film"),
         "everything": ("everything", "all", "bit of everything", "anything"),
     }
     for intent, words in aliases.items():
@@ -181,7 +252,13 @@ def _installed(model: dict[str, Any]) -> bool:
     filename = str(model.get("filename") or "")
     if not relative_dir or not filename:
         return False
-    return (models_dir() / relative_dir / filename).exists()
+    local = models_dir() / relative_dir / filename
+    if local.exists():
+        return True
+    from .inference.lmstudio_catalog import extra_volume_file_named
+
+    found = extra_volume_file_named(filename)
+    return bool(found and found.exists())
 
 
 def _model_row(model_id: str, *, status: str, selected: bool, reason: str = "") -> dict[str, Any]:
@@ -234,7 +311,11 @@ def _lm_studio_status() -> dict[str, Any]:
 
 
 def _disk_plan(info: HardwareInfo, download_models: list[dict[str, Any]], lm_studio: dict[str, Any]) -> dict[str, Any]:
-    free = float(info.disk_free_gb or 0)
+    from .inference.lmstudio_catalog import extra_volume_free_bytes, preferred_gguf_install_dir
+
+    os_free = float(info.disk_free_gb or 0)
+    extra_free = extra_volume_free_bytes() / (1024**3)
+    free = max(os_free, extra_free)
     model_download = sum(float(row.get("estimated_disk_gb") or 0) for row in download_models)
     runtime_overhead = BASE_INSTALL_GB
     lm_gb = LM_STUDIO_APP_GB if lm_studio.get("required") and not lm_studio.get("installed") else 0.0
@@ -242,8 +323,30 @@ def _disk_plan(info: HardwareInfo, download_models: list[dict[str, Any]], lm_stu
     required_with_reserve = round(required + SAFETY_RESERVE_GB, 1)
     enough = free >= required_with_reserve
     shortfall = max(0.0, round(required_with_reserve - free, 1))
+    need_bytes = int(required_with_reserve * (1024**3)) if required_with_reserve > 0 else 0
+    install_root = preferred_gguf_install_dir("", need_bytes=need_bytes)
+    try:
+        using_extra = install_root.resolve() != models_dir().resolve()
+    except OSError:
+        using_extra = False
+    if enough and using_extra:
+        message = (
+            f"Enough disk space on an extra drive: about {free:.0f} GB free; "
+            f"this setup needs about {required:.0f} GB plus a {SAFETY_RESERVE_GB:.0f} GB reserve. "
+            f"GGUFs will land under {install_root}."
+        )
+    elif enough:
+        message = (
+            f"Enough disk space: about {free:.0f} GB free; this setup needs about {required:.0f} GB plus a {SAFETY_RESERVE_GB:.0f} GB reserve."
+        )
+    else:
+        message = (
+            f"Not enough disk space: need about {shortfall:.0f} GB more free before installing the selected models."
+        )
     return {
         "free_gb": round(free, 1),
+        "os_free_gb": round(os_free, 1),
+        "extra_free_gb": round(extra_free, 1),
         "required_download_gb": round(model_download, 1),
         "jarvis_runtime_gb": runtime_overhead,
         "lm_studio_gb": lm_gb,
@@ -252,11 +355,9 @@ def _disk_plan(info: HardwareInfo, download_models: list[dict[str, Any]], lm_stu
         "free_after_gb": round(free - required, 1),
         "enough": enough,
         "shortfall_gb": shortfall,
-        "message": (
-            f"Enough disk space: about {free:.0f} GB free; this setup needs about {required:.0f} GB plus a {SAFETY_RESERVE_GB:.0f} GB reserve."
-            if enough
-            else f"Not enough disk space: need about {shortfall:.0f} GB more free before installing the selected models."
-        ),
+        "install_root": str(install_root),
+        "using_extra_volume": using_extra,
+        "message": message,
     }
 
 
@@ -267,10 +368,13 @@ def _mobile_plan() -> dict[str, Any]:
         "apk_supported": True,
         "pairing_script": "data/setup/configure-mobile-access.ps1",
         "same_lan": "pair from Phone after this PC allows LAN access",
-        "remote_access": "tailscale",
+        "remote_access": "companion TLS 4781",
         "router_forwarding_required": False,
-        "router_forwarding": "opt-in only",
-        "reason": "Direct internet port-forwarding is not required. Jarvis prefers LAN pairing or an authenticated private overlay (Tailscale) so the API is not exposed raw to the public internet.",
+        "router_forwarding": "never; off-LAN companion TLS 4781 is Tailscale only",
+        "reason": (
+            "Pair on the same LAN first. Off-LAN access is Tailscale only: install Tailscale on this PC and "
+            "the phone, then turn on remote access in Jarvis > Phone. No router port is ever opened."
+        ),
     }
 
 
@@ -323,6 +427,49 @@ def plan_interview(answers: dict[str, Any] | None = None, hw: HardwareInfo | Non
             ]
         )
 
+    front_choice = str(answers.get("front_profile") or "front_2b").strip()
+    if front_choice not in {"front_2b", "front_4b"}:
+        front_choice = "front_2b"
+    models.append(
+        _model_row(
+            "front_2b",
+            status="bundled",
+            selected=front_choice == "front_2b",
+            reason="Faster front model, included with Jarvis. Qwen3.5 2B Q4 stays on CPU and does not use GPU memory.",
+        )
+    )
+    models.append(
+        _model_row(
+            "front_4b",
+            status="front lane download",
+            selected=front_choice == "front_4b",
+            reason="Smarter front model. Qwen3.5 4B Q4 uses the GPU only when VRAM remains beside the worker and voice.",
+        )
+    )
+    want_multimedia = "multimedia" in intents or "research" in intents
+    multimedia_fit = has_gpu and vram_gb >= 8
+    install_blackgrid = bool(want_multimedia and multimedia_fit)
+    studio_components: list[dict[str, Any]] = [
+        _studio_row(
+            "blackgrid_comfyui",
+            status="recommended install" if install_blackgrid else "optional",
+            selected=install_blackgrid,
+            reason="BlackGrid Multimedia Studio sidecar for local creative pipelines.",
+        ),
+        _studio_row(
+            "hr_endless_sampler",
+            status="primary video engine" if install_blackgrid else "optional",
+            selected=install_blackgrid,
+            reason="HR Endless Sampler is the default long-form MiniMax H3 tool in BlackGrid.",
+        ),
+        _studio_row(
+            "minimax_h3_weights",
+            status="owner download" if install_blackgrid else "optional",
+            selected=install_blackgrid,
+            reason="Required model weights for HR Endless / MiniMax H3 workflows in ComfyUI.",
+        ),
+    ]
+
     recommended_class = str(hardware_rec.get("recommended_class") or "")
     role_policies = dict(hardware_rec.get("role_policies") or {})
     inference_choice = "local"
@@ -349,8 +496,11 @@ def plan_interview(answers: dict[str, Any] | None = None, hw: HardwareInfo | Non
         "inference_choice": inference_choice,
         "inference_profile": "bootstrap",
         "install_expert_27b": install_expert,
+        "front_profile": front_choice,
         "install_playwright": True,
+        "install_blackgrid_studio": install_blackgrid,
         "selected_models": [row["id"] for row in models if row.get("selected")],
+        "selected_studio_components": [row["id"] for row in studio_components if row.get("selected")],
     }
 
     download_models = [
@@ -375,9 +525,14 @@ def plan_interview(answers: dict[str, Any] | None = None, hw: HardwareInfo | Non
         f"Primary intents: {', '.join(intents)}.",
         f"Routing preference: {policy}; host resource target: {global_percent}%.",
         "Ornith 1.5 9B Q4_K_M remains the local bootstrap/fallback model.",
+        (
+            "Front lane: Faster (Qwen3.5 2B on CPU)."
+            if front_choice == "front_2b"
+            else "Front lane: Smarter (Qwen3.5 4B on GPU when it fits)."
+        ),
         disk["message"],
         "LM Studio is optional; Jarvis uses its bundled llama.cpp runtime by default.",
-        "Phone access defaults to LAN or Tailscale; Jarvis does not silently open a public router port.",
+        "Phone access defaults to LAN pairing; off-LAN access is Tailscale only (no router port is opened).",
     ]
     if install_expert:
         reasoning.append("A 27B local expert is selected for harder work and may use RAM offload when it does not fully fit VRAM.")
@@ -385,6 +540,10 @@ def plan_interview(answers: dict[str, Any] | None = None, hw: HardwareInfo | Non
         reasoning.append("Security specialists are prepared as gated roles; onboarding does not unlock Red or Blue Team access.")
     if voice:
         reasoning.append("Voice is enabled as a preference; typing remains available everywhere.")
+    if install_blackgrid:
+        reasoning.append(
+            "BlackGrid Multimedia Studio with HR Endless Sampler is selected as the primary creative video stack."
+        )
 
     return {
         "version": ONBOARDING_VERSION,
@@ -392,6 +551,7 @@ def plan_interview(answers: dict[str, Any] | None = None, hw: HardwareInfo | Non
         "hardware": _hardware_summary(info),
         "setup_state_patch": setup_patch,
         "recommended_models": models,
+        "recommended_studio_components": studio_components,
         "download_models": download_models,
         "keep_loaded": ["bootstrap_ornith"],
         "routing_policy": policy,
@@ -410,14 +570,21 @@ def render_download_script(plan: dict[str, Any]) -> str:
     models = list(plan.get("download_models") or [])
     disk = dict(plan.get("disk") or {})
     required = float(disk.get("required_with_reserve_gb") or 0)
+    using_extra = bool(disk.get("using_extra_volume"))
+    extra_root = str(disk.get("install_root") or "").strip()
+    models_assign = (
+        f"$Models = {_ps_quote(extra_root)}"
+        if using_extra and extra_root
+        else "$Models = Join-Path $Root 'models'"
+    )
     lines = [
         "#Requires -Version 5.1",
         "# Generated by Jarvis onboarding (RFC-0049). Safe to re-run.",
         "$ErrorActionPreference = 'Stop'",
         "$Root = (Resolve-Path (Join-Path $PSScriptRoot '..\\..')).Path",
-        "$Models = Join-Path $Root 'models'",
+        models_assign,
         f"$RequiredGb = {required:.1f}",
-        "$drive = Get-PSDrive -Name ([System.IO.Path]::GetPathRoot($Root).TrimEnd('\\').TrimEnd(':'))",
+        "$drive = Get-PSDrive -Name ([System.IO.Path]::GetPathRoot($Models).TrimEnd('\\').TrimEnd(':'))",
         "$FreeGb = [math]::Round($drive.Free / 1GB, 1)",
         "if ($RequiredGb -gt 0 -and $FreeGb -lt $RequiredGb) { throw \"Not enough disk space. Need about $RequiredGb GB including reserve; only $FreeGb GB is free.\" }",
         "$Python = Join-Path $Root '.venv\\Scripts\\python.exe'",
@@ -431,24 +598,34 @@ def render_download_script(plan: dict[str, Any]) -> str:
         "if (-not (Test-Path $Hf)) { $Hf = (Get-Command hf -ErrorAction SilentlyContinue).Source }",
         "if (-not $Hf) { throw 'huggingface_hub installed but hf CLI was not found.' }",
         "$env:HF_XET_HIGH_PERFORMANCE = '1'",
-        "",
-        "function Install-JarvisModel([string]$Repo, [string]$Include, [string]$Dir, [string]$Canonical) {",
-        "  $dest = Join-Path $Models $Dir",
-        "  $target = Join-Path $dest $Canonical",
-        "  if ((Test-Path $target) -and ((Get-Item $target).Length -gt 0)) { Write-Host \"Already present: $Canonical\"; return }",
-        "  New-Item -ItemType Directory -Force -Path $dest | Out-Null",
-        "  Write-Host \"Downloading $Repo ($Include)...\" -ForegroundColor Cyan",
-        "  & $Hf download $Repo --include $Include --local-dir $dest",
-        "  if ($LASTEXITCODE -ne 0) { throw \"Download failed: $Repo\" }",
-        "  if (-not (Test-Path $target)) {",
-        "    $found = Get-ChildItem -Path $dest -Recurse -File | Where-Object { $_.Name -like $Include } | Select-Object -First 1",
-        "    if (-not $found) { throw \"Download completed but no file matched $Include\" }",
-        "    if ($found.FullName -ne $target) { Copy-Item -Force $found.FullName $target }",
-        "  }",
-        "  Write-Host \"Ready: $target\" -ForegroundColor Green",
-        "}",
-        "",
     ]
+    if using_extra and extra_root:
+        lines.append("$env:HF_HOME = Join-Path $Models 'huggingface'")
+        lines.append("$env:HF_HUB_CACHE = Join-Path $env:HF_HOME 'hub'")
+        lines.append("New-Item -ItemType Directory -Force -Path $env:HF_HUB_CACHE | Out-Null")
+    lines.append("")
+    lines.append("function Install-JarvisModel([string]$Repo, [string]$Include, [string]$Dir, [string]$Canonical) {")
+    lines.append("  $dest = Join-Path $Models $Dir")
+    lines.append("  $target = Join-Path $dest $Canonical")
+    lines.append(
+        "  if ((Test-Path $target) -and ((Get-Item $target).Length -gt 0)) { "
+        'Write-Host "Already present: $Canonical"; return }'
+    )
+    lines.append("  New-Item -ItemType Directory -Force -Path $dest | Out-Null")
+    lines.append('  Write-Host "Downloading $Repo ($Include)..." -ForegroundColor Cyan')
+    lines.append("  & $Hf download $Repo --include $Include --local-dir $dest")
+    lines.append('  if ($LASTEXITCODE -ne 0) { throw "Download failed: $Repo" }')
+    lines.append("  if (-not (Test-Path $target)) {")
+    lines.append(
+        "    $found = Get-ChildItem -Path $dest -Recurse -File | "
+        "Where-Object { $_.Name -like $Include } | Select-Object -First 1"
+    )
+    lines.append('    if (-not $found) { throw "Download completed but no file matched $Include" }')
+    lines.append("    if ($found.FullName -ne $target) { Copy-Item -Force $found.FullName $target }")
+    lines.append("  }")
+    lines.append('  Write-Host "Ready: $target" -ForegroundColor Green')
+    lines.append("}")
+    lines.append("")
     if not models:
         lines.append("Write-Host 'All selected downloadable models are already present.' -ForegroundColor Green")
     else:
@@ -492,24 +669,19 @@ def render_mobile_script(plan: dict[str, Any]) -> str:
     return "\r\n".join(
         [
             "#Requires -Version 5.1",
-            "param([switch]$UseRouterPortForward)",
             "$ErrorActionPreference = 'Stop'",
             "$Port = 4781",
+            "$BeaconPort = 4782",
             "Write-Host 'Configuring Jarvis phone access...' -ForegroundColor Cyan",
             "if (Get-Command netsh -ErrorAction SilentlyContinue) {",
             "  netsh advfirewall firewall delete rule name='Jarvis Phone LAN' | Out-Null",
             "  netsh advfirewall firewall delete rule name='Jarvis companion TLS 4781' | Out-Null",
+            "  netsh advfirewall firewall delete rule name='Jarvis companion LAN beacon 4782' | Out-Null",
             "  netsh advfirewall firewall add rule name='Jarvis companion TLS 4781' dir=in action=allow protocol=TCP localport=$Port profile=any | Out-Null",
+            "  netsh advfirewall firewall add rule name='Jarvis companion LAN beacon 4782' dir=in action=allow protocol=UDP localport=$BeaconPort profile=any | Out-Null",
             "}",
-            "if (-not (Get-Command tailscale -ErrorAction SilentlyContinue)) {",
-            "  if (Get-Command winget -ErrorAction SilentlyContinue) { winget install --id Tailscale.Tailscale -e --accept-package-agreements --accept-source-agreements }",
-            "}",
-            "if (Get-Command tailscale -ErrorAction SilentlyContinue) {",
-            "  Write-Host 'Tailscale available. Sign in once if this PC is not already connected; no router port forwarding is needed.' -ForegroundColor Green",
-            "}",
-            "if ($UseRouterPortForward) {",
-            "  Write-Warning 'Do not forward portal TCP 4780. Open Jarvis > Phone > Prepare connection to map companion TLS 4781 only (UPnP, NAT-PMP, PCP, gateway SSH, or reverse tunnel).'",
-            "}",
+            "Write-Host 'LAN pairing is ready. Off-LAN access is Tailscale only: install Tailscale on this PC and the phone, then turn on remote access in Jarvis > Phone.' -ForegroundColor Green",
+            "Write-Host 'Do not forward any router port; Jarvis never exposes 4780 or 4781 to the internet.' -ForegroundColor Yellow",
             "Write-Host 'Phone access preparation complete. Open Jarvis > Phone for companion pairing.' -ForegroundColor Green",
             "",
         ]

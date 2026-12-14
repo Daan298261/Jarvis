@@ -10,7 +10,7 @@ import json
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
 from . import audit, cache, metrics, quartermaster
@@ -207,6 +207,7 @@ def decide(
     *,
     use_cache: bool = True,
     request_id: str | None = None,
+    clock: Callable[[], float] = time.perf_counter,
 ) -> DecisionResult:
     """
     Provider-neutral Reflex entrypoint.
@@ -215,8 +216,10 @@ def decide(
     the question to Jev (if allowed) then the generative/model lane. Deterministic
     rules run only for hard safety (policy deny/approval, technical-speak fence).
     """
-    started = time.perf_counter()
-    rid = request_id or uuid4().hex
+    started = clock()
+    raw_state = dict(state or {})
+    owner_request_id = raw_state.pop("_owner_turn_request_id", None)
+    rid = request_id or owner_request_id or uuid4().hex
     deadline = float(deadline_ms if deadline_ms is not None else DEFAULT_DEADLINE_MS)
     if deadline <= 0:
         deadline = DEFAULT_DEADLINE_MS
@@ -226,7 +229,10 @@ def decide(
     if dclass not in REFLEX_DECISION_CLASSES:
         log.warning("Reflex decide() called with unlisted decision_class %r", dclass)
     qlist = normalize_questions(questions)
-    projection = compact_state(state)
+    for q in qlist:
+        if q.decision_class and q.decision_class not in REFLEX_DECISION_CLASSES:
+            raise ValueError(f"question {q.id!r} has unlisted decision_class {q.decision_class!r}")
+    projection = compact_state(raw_state)
 
     # Hard safety only: policy deny/approval and the technical-speak fence.
     rules_result = rules.decide(
@@ -252,18 +258,27 @@ def decide(
         quartermaster.record_outcome(dclass, "rules", latency_ms=guarded.latency.total_ms, quality=_quality(guarded))
         return guarded
 
-    laya_ready = laya_runtime.is_ready()
-    jev_ready = jev_adapter.available(privacy=privacy, decision_class=dclass)[0]
+    from ..engine_mode import engine_mode
+    mode = engine_mode()
+    typed_enabled = mode not in {"model_only", "_rules_only"}
+    generation_enabled = mode not in {"reflex_only", "_rules_only"}
+    laya_ready = typed_enabled and laya_runtime.is_ready()
+    # Jev is only a candidate here. Check its entitlement/key/WAN gate when
+    # actually trying it, after a warm Laya result has had the first chance.
+    jev_ready = typed_enabled and privacy == "allow_cloud"
     order = quartermaster.select_provider_order(
         dclass,
         privacy=privacy,
         laya_ready=laya_ready,
         jev_ready=jev_ready,
     )
+    order = [provider for provider in order
+             if (typed_enabled or provider not in {"laya", "jev"})
+             and (generation_enabled or provider != "generative")]
 
     last_error = ""
     for provider in order:
-        remaining = deadline - (time.perf_counter() - started) * 1000.0
+        remaining = deadline - (clock() - started) * 1000.0
         if remaining <= 1.0:
             result = _deadline_fallback(
                 state=projection,
@@ -271,7 +286,7 @@ def decide(
                 decision_class=dclass,
                 reason=f"deadline exceeded before {provider}",
                 request_id=rid,
-                spent_ms=(time.perf_counter() - started) * 1000.0,
+                spent_ms=(clock() - started) * 1000.0,
             )
             metrics.record(result)
             audit.record_event("reflex_deadline_fallback", result.as_dict())
@@ -315,7 +330,7 @@ def decide(
             quartermaster.record_outcome(
                 dclass,
                 provider,
-                latency_ms=(time.perf_counter() - started) * 1000.0,
+                latency_ms=(clock() - started) * 1000.0,
                 quality=0.0,
             )
             result = _deadline_fallback(
@@ -324,7 +339,7 @@ def decide(
                 decision_class=dclass,
                 reason=str(exc),
                 request_id=rid,
-                spent_ms=(time.perf_counter() - started) * 1000.0,
+                spent_ms=(clock() - started) * 1000.0,
             )
             metrics.record(result)
             audit.record_event("reflex_deadline_fallback", result.as_dict())
@@ -334,7 +349,7 @@ def decide(
             quartermaster.record_outcome(
                 dclass,
                 provider,
-                latency_ms=(time.perf_counter() - started) * 1000.0,
+                latency_ms=(clock() - started) * 1000.0,
                 quality=0.0,
             )
             audit.record_event(
@@ -350,7 +365,7 @@ def decide(
             continue
 
         result.request_id = rid
-        result.latency.total_ms = (time.perf_counter() - started) * 1000.0
+        result.latency.total_ms = (clock() - started) * 1000.0
         missing = _enforce_bounds(result, qlist)
         if missing:
             last_error = f"{provider} returned out-of-domain or missing answers for: {', '.join(missing)}"
@@ -424,9 +439,19 @@ def decide(
         )
         return guarded
 
+    if not generation_enabled:
+        rules_result.fallback_used = True
+        rules_result.fallback_reason = last_error or "No configured JEV/Laya provider answered; generative model disabled"
+        rules_result.fallback_source = "rules"
+        rules_result.request_id = rid
+        guarded = _apply_policy_guard(state=projection, decision_class=dclass, result=rules_result)
+        metrics.record(guarded)
+        audit.record_event("reflex_decision", guarded.as_dict())
+        return guarded
+
     # Exhausted providers → generative, then rules deadline fallback.
-    remaining = deadline - (time.perf_counter() - started) * 1000.0
-    if remaining > 1.0:
+    remaining = deadline - (clock() - started) * 1000.0
+    if remaining > 1.0 and generation_enabled:
         try:
             gen = generative.decide(
                 state=projection,
@@ -437,7 +462,7 @@ def decide(
             gen.request_id = rid
             gen.fallback_reason = gen.fallback_reason or last_error or "no typed provider"
             gen.fallback_source = "generative"
-            gen.latency.total_ms = (time.perf_counter() - started) * 1000.0
+            gen.latency.total_ms = (clock() - started) * 1000.0
             guarded = _apply_policy_guard(state=projection, decision_class=dclass, result=gen)
             metrics.record(guarded)
             audit.record_event("reflex_decision", guarded.as_dict())
@@ -451,7 +476,7 @@ def decide(
         decision_class=dclass,
         reason=last_error or "all providers failed",
         request_id=rid,
-        spent_ms=(time.perf_counter() - started) * 1000.0,
+        spent_ms=(clock() - started) * 1000.0,
     )
     metrics.record(result)
     audit.record_event("reflex_deadline_fallback", result.as_dict())

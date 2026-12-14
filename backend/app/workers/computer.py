@@ -18,8 +18,9 @@ from pathlib import Path
 from typing import Any
 
 from ..tools.base import ToolResult
+from ..tools.owner_paths import direct_child_env
 
-UFO_TIMEOUT_SECONDS = 180
+UFO_TIMEOUT_SECONDS = 420
 CUA_TIMEOUT_SECONDS = 180
 
 
@@ -30,6 +31,9 @@ def _module_available(name: str) -> bool:
 def ufo_checkout_root() -> Path | None:
     """Microsoft UFO2 clone: JARVIS_UFO_ROOT, or data/modules/ufo[2]."""
     candidates: list[Path] = []
+    from .isolated_runtime import installed_worker_python, runtime_root
+    if installed_worker_python("ufo"):
+        candidates.append(runtime_root("ufo") / "checkout")
     env = (os.environ.get("JARVIS_UFO_ROOT") or "").strip()
     if env:
         candidates.append(Path(env))
@@ -54,6 +58,10 @@ def ufo_checkout_root() -> Path | None:
 
 def ufo_python(checkout: Path | None = None) -> str:
     root = checkout or ufo_checkout_root()
+    from .isolated_runtime import installed_worker_python, runtime_root
+    isolated = installed_worker_python("ufo")
+    if isolated and root == runtime_root("ufo") / "checkout":
+        return str(isolated)
     if root is not None:
         for rel in (Path(".venv") / "Scripts" / "python.exe", Path(".venv") / "bin" / "python"):
             candidate = root / rel
@@ -150,6 +158,7 @@ class ComputerUseBackend:
     async def _invoke(self, command: list[str], timeout: int) -> tuple[str, str, int]:
         proc = await asyncio.create_subprocess_exec(
             *command,
+            env=direct_child_env(),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -210,8 +219,9 @@ class NativeWindowsBackend(ComputerUseBackend):
             )
         del timeout_seconds
         from ..tools.desktop import DesktopTool, parse_desktop_goal
+        from ..tools.registry import REGISTRY
 
-        tool = DesktopTool()
+        tool = DesktopTool(lambda: getattr(REGISTRY, "_context", None))
         data: dict[str, Any] = {"backend": self.id, "goal": goal, "app": app, "actions": []}
         parts: list[str] = []
         executed = False
@@ -358,8 +368,14 @@ class UFOBackend(ComputerUseBackend):
         env = self._openai_env()
         cwd = None
         if kind.startswith("checkout:"):
+            if env.get("OPENAI_API_KEY") not in {None, "", "local"}:
+                return ToolResult(False, "", error=(
+                    "This UFO checkout requires a disk-based config for its model credential. "
+                    "ANZU does not store that credential in the checkout. Use the native desktop tool."
+                ))
             cwd = kind.split(":", 1)[1]
             env["PYTHONPATH"] = cwd + os.pathsep + env.get("PYTHONPATH", "")
+            self._sync_local_llm_config(Path(cwd), env)
         try:
             stdout, stderr, code = await self._invoke(command, timeout, env=env, cwd=cwd)
         except Exception as exc:
@@ -370,7 +386,11 @@ class UFOBackend(ComputerUseBackend):
             )
         output = (stdout or stderr or "").strip()
         data = {"backend": self.id, "kind": kind, "command": command, "exit_code": code, "app": app}
-        if code != 0:
+        # UFO² often returns a non-zero process code after a finished Host/App
+        # session (evaluation / teardown). Prefer the EvaluationAgent verdict.
+        completed = code == 0 or self._ufo_session_completed(output)
+        data["session_completed"] = completed
+        if not completed:
             return ToolResult(
                 False,
                 output,
@@ -380,20 +400,101 @@ class UFOBackend(ComputerUseBackend):
         reminder = "\n\nJarvis must independently inspect the UI (desktop snapshot or named control) after UFO returns."
         return ToolResult(True, (output or "UFO finished.") + reminder, data=data)
 
+    @staticmethod
+    def _ufo_session_completed(output: str) -> bool:
+        text = output or ""
+        lowered = text.lower()
+        if "task is complete" in lowered and re.search(r"task is complete[^\n]*\n\|?\s*yes\b", text, re.I):
+            return True
+        if re.search(r"\|\s*FINISH\s*\|", text) and "successfully" in lowered:
+            return True
+        if "evaluationagent response" in lowered and re.search(
+            r"task is complete[\s\S]{0,120}\byes\b", text, re.I
+        ):
+            return True
+        return False
+
     def _openai_env(self) -> dict[str, str]:
         """Point UFO² at the local OpenAI-compatible llama.cpp endpoint (>=20k ctx)."""
-        env = os.environ.copy()
+        env = direct_child_env()
         try:
             from ..config import load_settings
 
             inf = load_settings().inference
             base = f"http://{inf.host}:{int(inf.port)}/v1"
+            # Prefer a real model id. Inference profile names (balanced/…) are not
+            # OpenAI model ids and cause UFO HostAgent 404s against Ollama/llama.cpp.
+            model = str(
+                getattr(inf, "remote_model", "")
+                or getattr(inf, "model", "")
+                or ""
+            ).strip()
         except Exception:
             base = "http://127.0.0.1:8088/v1"
-        env.setdefault("OPENAI_BASE_URL", base)
-        env.setdefault("OPENAI_API_BASE", base)
-        env.setdefault("OPENAI_API_KEY", env.get("OPENAI_API_KEY") or "local")
+            model = ""
+        if not model:
+            model = self._discover_local_model(base) or "Qwen3.5-9B"
+        env.update(OPENAI_BASE_URL=base, OPENAI_API_BASE=base, OPENAI_API_KEY=os.environ.get("JARVIS_LLM_API_KEY") or "local", JARVIS_UFO_API_MODEL=model)
         return env
+
+    @staticmethod
+    def _discover_local_model(base: str) -> str | None:
+        """Best-effort model id from the live OpenAI-compatible /v1/models listing."""
+        try:
+            import json
+            import urllib.request
+
+            root = base.rstrip("/")
+            if root.endswith("/v1"):
+                url = f"{root}/models"
+            else:
+                url = f"{root}/v1/models"
+            with urllib.request.urlopen(url, timeout=3) as resp:
+                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+            rows = payload.get("data") or payload.get("models") or []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                name = str(row.get("id") or row.get("name") or row.get("model") or "").strip()
+                if name:
+                    return name
+        except Exception:
+            return None
+        return None
+
+    def _sync_local_llm_config(self, checkout: Path, env: dict[str, str]) -> None:
+        """Rewrite UFO agents.yaml so Host/App agents use Jarvis's local /v1 endpoint.
+
+        UFO² defaults / stale templates can route through Azure AD and fail with
+        \"AAD API scope base and tenant ID must be specified\" even when the
+        checkout is present. Keep API_TYPE=openai and the loaded local model.
+        """
+        path = checkout / "config" / "ufo" / "agents.yaml"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return
+        base = (env.get("OPENAI_API_BASE") or env.get("OPENAI_BASE_URL") or "http://127.0.0.1:8088/v1").rstrip(
+            "/"
+        )
+        if base.endswith("/chat/completions"):
+            base = base[: -len("/chat/completions")]
+        model = env.get("JARVIS_UFO_API_MODEL") or "Qwen3.5-9B"
+        block = (
+            "  VISUAL_MODE: false\n"
+            "  REASONING_MODEL: false\n"
+            '  API_TYPE: "openai"\n'
+            f'  API_BASE: "{base}"\n'
+            '  API_KEY: "local"\n'
+            f'  API_MODEL: "{model}"\n'
+            '  API_VERSION: "2024-02-15-preview"\n'
+        )
+        agents = ("HOST_AGENT", "APP_AGENT", "BACKUP_AGENT", "EVALUATION_AGENT", "OPERATOR")
+        body = "\n".join(f"{name}:\n{block}" for name in agents) + "\n"
+        try:
+            path.write_text(body, encoding="utf-8")
+        except OSError:
+            return
 
     async def _invoke(
         self,
@@ -406,7 +507,7 @@ class UFOBackend(ComputerUseBackend):
             *command,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            env=env,
+            env=env or direct_child_env(),
             cwd=cwd or None,
         )
         try:
@@ -426,10 +527,13 @@ class CuaBackend(ComputerUseBackend):
     id = "cua"
     name = "Cua"
     license_id = "MIT"
-    modules = ("cua", "computer", "agent_s", "agent_s2")
-    clis = ("cua",)
+    modules = ("cua_driver",)
+    clis = ()
 
     def detect_kind(self) -> str | None:
+        from .isolated_runtime import installed_worker_python
+        if installed_worker_python("cua"):
+            return "isolated:cua-driver"
         for name in self.modules:
             if _module_available(name):
                 return f"python-module:{name}"
@@ -491,6 +595,10 @@ class CuaBackend(ComputerUseBackend):
                     "Use the native desktop tool (UI Automation) instead."
                 ),
             )
+        if kind in {"isolated:cua-driver", "python-module:cua_driver"}:
+            from .isolated_runtime import run_isolated
+            from .local_llm import local_openai_base_url, local_openai_model
+            return await run_isolated("cua", {"goal": goal.strip(), "app": app, "base_url": local_openai_base_url(), "model": local_openai_model(), "api_key": os.environ.get("JARVIS_LLM_API_KEY") or "local"}, timeout=timeout_seconds or CUA_TIMEOUT_SECONDS, executable_override=sys.executable if kind == "python-module:cua_driver" else None)
         command = self.build_command(str(goal).strip(), app, kind)
         timeout = timeout_seconds or CUA_TIMEOUT_SECONDS
         try:
@@ -516,6 +624,7 @@ class CuaBackend(ComputerUseBackend):
     async def _invoke(self, command: list[str], timeout: int) -> tuple[str, str, int]:
         proc = await asyncio.create_subprocess_exec(
             *command,
+            env=direct_child_env(),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -572,10 +681,13 @@ async def run_reflex_computer_use(
                 ),
             )
         from ..tools.desktop import DesktopTool
+        from ..tools.registry import REGISTRY
         from ..reflex_loop.runtime import run_reflex_live_desktop
 
         if app:
-            focused = await DesktopTool().execute(action="focus", title=app)
+            focused = await DesktopTool(lambda: getattr(REGISTRY, "_context", None)).execute(
+                action="focus", title=app
+            )
             if not focused.success:
                 return ToolResult(False, focused.output or "", error=focused.error or "focus failed")
         return await run_reflex_live_desktop(text, app=str(app or ""))

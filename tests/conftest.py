@@ -22,6 +22,13 @@ async def _database_engine_hygiene_after_test():
     await dispose_database_engine()
 
 
+@pytest.fixture(autouse=True)
+def _isolated_optional_worker_test_paths(tmp_path, monkeypatch):
+    """Unit tests must never install into or detect the owner's worker environments."""
+    from app.workers import isolated_runtime
+    monkeypatch.setattr(isolated_runtime, "runtime_root", lambda worker_id: tmp_path / "workers" / worker_id)
+
+
 @pytest.fixture
 async def jarvis_env(tmp_path, monkeypatch):
     from app.db import session as session_mod
@@ -67,6 +74,42 @@ async def _mcp_runtime_hygiene_after_test():
         pass
 
 
+@pytest.fixture
+def connected_mcp():
+    """Register a connected MCP tool as MCPRuntime.refresh would (server name, tool, optional annotations)."""
+    from app.tools.mcp_runtime import MCP, mcp_tool_key
+
+    def connect(server: str, tool: str, annotations: dict | None = None) -> str:
+        key = mcp_tool_key(server, tool)
+        MCP._tools[key] = {
+            "server": {"id": server, "name": server, "transport": "stdio", "enabled": True},
+            "tool": {"name": tool, "inputSchema": {"type": "object"}, "annotations": annotations},
+            "remote_name": tool,
+        }
+        return key
+
+    yield connect
+    MCP.reset_for_tests()
+
+
+@pytest.fixture
+def connected_mcp_server():
+    """Register a connected MCP tool for a full server config (id, command, args) as refresh would."""
+    from app.tools.mcp_runtime import MCP, mcp_tool_key
+
+    def connect(server: dict, tool: str, annotations: dict | None = None) -> str:
+        key = mcp_tool_key(str(server["name"]), tool)
+        MCP._tools[key] = {
+            "server": server,
+            "tool": {"name": tool, "inputSchema": {"type": "object"}, "annotations": annotations},
+            "remote_name": tool,
+        }
+        return key
+
+    yield connect
+    MCP.reset_for_tests()
+
+
 @pytest.fixture(autouse=True)
 def _clock_log_isolated(tmp_path, monkeypatch):
     """Keep the daily UTC clock log off the repo data/ dir so suite order cannot leak."""
@@ -108,3 +151,14 @@ def _disable_background_verify_by_default(request, monkeypatch):
     if "rfc0128" in request.node.nodeid:
         return
     monkeypatch.setenv("JARVIS_BACKGROUND_VERIFY", "0")
+
+
+@pytest.fixture(autouse=True)
+def _fresh_anzu_loaded_ledger():
+    """The keep-warm ledger of ANZU-loaded models is process-global: one test's load must not make a model
+    'ANZU-loaded' (and so subject to the idle TTL policy) in the next test."""
+    from app.inference.loaded_models import LOADED
+
+    LOADED.clear()
+    yield
+    LOADED.clear()

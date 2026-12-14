@@ -6,6 +6,7 @@ import {
   DEFAULT_PRESENTATION_SETTINGS,
   type AttentionMode,
   type PresencePerformancePreset,
+  type OrbVisual,
   type PresentationSettings,
   type ReducedMotionMode,
   type ShellMode,
@@ -18,12 +19,15 @@ const SHELLS = new Set<ShellMode>(["classic", "hud"])
 const PRESETS = new Set<PresencePerformancePreset>(["auto", "efficient", "balanced", "cinematic"])
 const ATTENTION = new Set<AttentionMode>(["off", "pointer", "camera"])
 const MOTION = new Set<ReducedMotionMode>(["system", "reduce", "full"])
+let presentationRevision = 0
+const ORB_VISUALS = new Set<OrbVisual>(["apex", "shipnotes_voice", "shipnotes_signal"])
 
 function safeAvatarId(value: unknown): string {
   if (typeof value !== "string") return DEFAULT_PRESENTATION_SETTINGS.avatarId
   const trimmed = value.trim()
   if (!trimmed || trimmed.length > 80) return DEFAULT_PRESENTATION_SETTINGS.avatarId
-  return trimmed
+  if (trimmed === "humanoid_legacy") return "jarvis_base"
+  return trimmed === "mythic_legacy_c" || trimmed === "mythic_legacy_d" ? "mythic_living_b" : trimmed
 }
 
 export function normalizePresentation(value: unknown): PresentationSettings {
@@ -34,12 +38,16 @@ export function normalizePresentation(value: unknown): PresentationSettings {
   const attentionRaw = raw.attentionMode ?? raw.attention_mode
   const motionRaw = raw.reducedMotion ?? raw.reduced_motion
   const avatarRaw = raw.avatarId ?? raw.avatar_id
+  const orbRaw = raw.orbVisual ?? raw.orb_visual
 
   return {
     shell: typeof shellRaw === "string" && SHELLS.has(shellRaw as ShellMode)
       ? shellRaw as ShellMode
       : DEFAULT_PRESENTATION_SETTINGS.shell,
     requestedPresence: parseRequestedPresence(presenceRaw),
+    orbVisual: typeof orbRaw === "string" && ORB_VISUALS.has(orbRaw as OrbVisual)
+      ? orbRaw as OrbVisual
+      : DEFAULT_PRESENTATION_SETTINGS.orbVisual,
     performancePreset: typeof presetRaw === "string" && PRESETS.has(presetRaw as PresencePerformancePreset)
       ? presetRaw as PresencePerformancePreset
       : DEFAULT_PRESENTATION_SETTINGS.performancePreset,
@@ -91,8 +99,10 @@ function announce(settings: PresentationSettings): void {
 }
 
 export async function refreshPresentationFromBackend(): Promise<PresentationSettings> {
+  const revision = presentationRevision
   const response = await api<any>("/api/settings")
   const settings = normalizePresentation(response?.presentation)
+  if (revision !== presentationRevision) return readPresentationBootstrap()
   cachePresentation(settings)
   announce(settings)
   return settings
@@ -102,11 +112,13 @@ export async function updatePresentation(
   patch: Partial<PresentationSettings>,
 ): Promise<PresentationSettings> {
   const current = readPresentationBootstrap()
+  const revision = ++presentationRevision
   const requested = normalizePresentation({ ...current, ...patch })
   const body: Record<string, unknown> = {}
 
   if (patch.shell !== undefined) body.presentation_shell = requested.shell
   if (patch.requestedPresence !== undefined) body.presentation_requested_presence = requested.requestedPresence
+  if (patch.orbVisual !== undefined) body.presentation_orb_visual = requested.orbVisual
   if (patch.performancePreset !== undefined) body.presentation_performance_preset = requested.performancePreset
   if (patch.attentionMode !== undefined) body.presentation_attention_mode = requested.attentionMode
   if (patch.reducedMotion !== undefined) body.presentation_reduced_motion = requested.reducedMotion
@@ -135,6 +147,7 @@ export async function updatePresentation(
     window.clearTimeout(deadline)
   }
   const settings = normalizePresentation(response?.presentation ?? requested)
+  if (revision !== presentationRevision) return readPresentationBootstrap()
   cachePresentation(settings)
   announce(settings)
   return settings

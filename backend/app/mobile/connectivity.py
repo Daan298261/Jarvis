@@ -1,15 +1,14 @@
-"""Owner-enabled mobile ingress lifecycle and bounded UPnP port leases."""
+"""Owner-enabled mobile ingress lifecycle: LAN TLS gateway plus Tailscale (RFC-0215)."""
 from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager
 import errno
 import ipaddress
-import os
+import logging
 import socket
 import ssl
 import time
-import uuid
 from urllib.parse import urlsplit
 
 import httpx
@@ -20,8 +19,12 @@ from .companion_security import GUARD
 from .gateway import gateway_app, identity_covers, server_identity
 from .lan_beacon import LanBeaconServer, public_beacon_payload
 from .store import database, get, put
+from .port_forward_access import PortForwardMixin
 
 PORT = 4781
+PAIRING_LOCK_TIMEOUT_SECONDS = 3
+PAIRING_GATEWAY_TIMEOUT_SECONDS = 25
+log = logging.getLogger(__name__)
 
 
 def origin(value: str) -> str:
@@ -46,58 +49,33 @@ def dial_host(value: str) -> str:
 
 def lan_hosts():
     from ..api.mobile import _lan_hosts
-    return [host for host in _lan_hosts() if ipaddress.ip_address(host).is_private
-            and not ipaddress.ip_address(host).is_loopback and not ipaddress.ip_address(host).is_link_local]
+    from .wan_forward import is_rfc1918_ipv4, order_lan_hosts
+
+    hosts = [host for host in _lan_hosts() if is_rfc1918_ipv4(host)]
+    return order_lan_hosts(hosts)
 
 
-def router_candidate(username: str = "", password: str = ""):
-    last_error: Exception | None = None
-    try:
-        import miniupnpc
+def preferred_lan_ipv4(gateway: str = "") -> str:
+    """RFC1918 address on the default-gateway subnet — not lexicographic lan_hosts()[0]."""
+    from .wan_forward import default_gateway_ipv4, mapping_lan_ipv4
 
-        router = miniupnpc.UPnP()
-        router.discoverdelay = 2000 if username else 1500
-        router.discover()
-        router.selectigd()
-        if username:
-            router.username = username
-            router.password = password or ""
-        address = ipaddress.ip_address(router.externalipaddress())
-        if address.version != 4 or not address.is_global:
-            raise ValueError("Router has no public IPv4 address; hosted relay or SSH reverse tunnel is needed for remote access")
-        return router, str(address)
-    except ImportError as exc:
-        last_error = exc
-    except Exception as exc:
-        if "no public IPv4" in str(exc).lower():
-            raise
-        last_error = exc
-    try:
-        from .igd import stdlib_igd_candidate
-
-        lan = next(iter(lan_hosts()), "")
-        return stdlib_igd_candidate(username, password, lanaddr=lan)
-    except Exception as exc:
-        last_error = exc
-    raise ValueError(str(last_error) if last_error else "No IGD available")
+    gw = (gateway or "").strip()
+    if not gw:
+        try:
+            gw = default_gateway_ipv4()
+        except Exception:
+            gw = ""
+    return mapping_lan_ipv4(lan_hosts(), gw)
 
 
-def owned_mapping(mapping, host, marker):
-    return bool(mapping and mapping[0] == host and int(mapping[1]) == PORT and mapping[2] == marker)
+def _self_test_headers(endpoint: str) -> dict[str, str]:
+    """The per-boot self-test secret only ever goes to this machine's own loopback."""
+    from .gateway import SELF_TEST_HEADER, SELF_TEST_SECRET
 
-
-def map_router(router, marker):
-    mapping = router.getspecificportmapping(PORT, "TCP")
-    if mapping and not owned_mapping(mapping, router.lanaddr, marker):
-        raise ValueError("Router port 4781 is already used by another mapping; existing mapping preserved")
-    # Request a finite lease. Routers supporting permanent leases only use relay instead.
-    if not router.addportmapping(PORT, "TCP", router.lanaddr, PORT, marker, "", 3600):
-        raise RuntimeError("Router declined the one-hour mobile gateway lease")
-
-
-def unmap_router(router, marker):
-    if owned_mapping(router.getspecificportmapping(PORT, "TCP"), router.lanaddr, marker):
-        router.deleteportmapping(PORT, "TCP")
+    host = (urlsplit(endpoint).hostname or "").lower()
+    if host in {"127.0.0.1", "::1", "localhost"}:
+        return {SELF_TEST_HEADER: SELF_TEST_SECRET}
+    return {}
 
 
 class EmbeddedServer(uvicorn.Server):
@@ -107,17 +85,19 @@ class EmbeddedServer(uvicorn.Server):
         yield
 
 
-class Connectivity:
+class Connectivity(PortForwardMixin):
     def __init__(self):
         self.lock = asyncio.Lock()
         self.server = None
         self.server_task = None
+        self._gateway_hosts: tuple[str, ...] = ()
         self.router = None
         self.marker = ""
-        self.identity = None
         self.public_ip = None
         self.natpmp_gateway = None
+        self.ssh_gateway = None
         self.pcp_nonce = None
+        self.identity = None
         self.remote_prepared = False
         self.state = {
             "state": "starting",
@@ -130,41 +110,114 @@ class Connectivity:
         self.state.update(changes, updated_at=time.time())
 
     def snapshot(self):
-        from .wan_forward import redact_wan_config
-
         payload = {**self.state, "heartbeat_at": time.time(), "worker": "Jarvis desktop"}
         payload.update(GUARD.snapshot())
-        payload["wan"] = redact_wan_config(self.config())
+        cfg = self.config()
+        payload["remote"] = bool(cfg.get("remote"))
+        payload["tailscale_enabled"] = cfg.get("tailscale", True) is not False
+        if cfg.get("connection_mode") == "public_forward":
+            from .wan_forward import redact_wan_config
+            payload["wan"] = redact_wan_config(cfg)
+        payload["connection_mode"] = cfg.get("connection_mode", "tailscale" if cfg.get("remote") else "lan")
+        evidence = self.state.get("phone_verification")
+        payload["phone_verified"] = bool(evidence and evidence.get("endpoint") in payload.get("endpoints", [])
+                                        and time.time() - evidence.get("verified_at", 0) < 86400)
         return payload
 
     def config(self):
         with database() as db:
-            return get(db, "network", "config") or {
-                "enabled": True,
-                "remote": False,
-                "marker": "Jarvis-" + str(uuid.uuid4()),
-                "wan_method": "auto",
-            }
+            stored = get(db, "network", "config")
+            if stored is None:
+                return {
+                    "enabled": True,
+                    "remote": False,
+                    "remote_explicit": False,
+                    "rfc0215_migrated": True,
+                }
+            if not stored.get("rfc0215_migrated"):
+                # RFC-0215 one-time migration: older builds defaulted remote=True on any
+                # connection POST, so only an explicit owner choice may keep it on.
+                if not stored.get("remote_explicit"):
+                    if stored.get("remote"):
+                        log.warning("RFC-0215 migration: remote companion access switched off (it was not an explicit owner choice)")
+                    stored["remote"] = False
+                stored["rfc0215_migrated"] = True
+                put(db, "network", "config", stored)
+            return stored
 
-    async def configure(self, enabled: bool, remote: bool, extras: dict | None = None):
+    async def configure(self, enabled: bool, remote: bool | None, tailscale: bool | None = None, extras: dict | None = None):
         if self.lock.locked():
             raise HTTPException(409, "Connection setup is already running")
         async with self.lock:
             config = self.config()
-            config.update(enabled=enabled, remote=remote)
+            was_mode = config.get("connection_mode", "tailscale" if config.get("remote") else "lan")
+            if isinstance(tailscale, dict):
+                extras, tailscale = tailscale, None
             if extras:
-                from .wan_forward import WAN_METHODS
+                config.update(extras)
+            config.setdefault("marker", "Jarvis-" + __import__("uuid").uuid4().hex)
+            was_remote = bool(config.get("remote"))
+            config.update(enabled=enabled)
+            if remote is not None:
+                config.update(remote=bool(remote), remote_explicit=True)
+            if tailscale is not None:
+                config["tailscale"] = bool(tailscale)
+            new_mode = config.get("connection_mode", "tailscale" if config.get("remote") else "lan")
+            if bool(config.get("remote")) != was_remote or (bool(config.get("remote")) and new_mode != was_mode):
+                # Codes minted for LAN-only use may live 60 minutes; any change of exposure burns them.
+                from .identity import invalidate_unclaimed_pairing_codes
 
-                for key, value in extras.items():
-                    if value is None:
-                        continue
-                    if key == "wan_method" and str(value).strip().lower() not in WAN_METHODS:
-                        raise HTTPException(400, "Unknown WAN method")
-                    config[key] = value
+                invalidate_unclaimed_pairing_codes()
+                log.warning("Remote companion access turned %s by the owner; unclaimed pairing codes invalidated",
+                            "on" if config.get("remote") else "off")
             with database() as db:
                 put(db, "network", "config", config)
+            # The gateway caches the remote flag for 5 s; a toggle (above all *off*) must bite now.
+            from .gateway import invalidate_remote_cache
+
+            invalidate_remote_cache()
+            if self.identity and self.server_task and not self.server_task.done():
+                await self.start_gateway(self.identity)
             await self.apply_remote(config)
         return self.snapshot()
+
+    def _pairing_ready(self, snapshot):
+        return bool(self.config().get("enabled") and snapshot.get("local_verified")
+                    and snapshot.get("endpoints") and snapshot.get("server_pin")
+                    and self.server_task and not self.server_task.done())
+
+    async def prepare_pairing(self):
+        """Reuse ready LAN ingress without waiting for unrelated remote discovery."""
+        if GUARD.cooldown_active():
+            raise HTTPException(409, "Pairing is paused during the security cooldown")
+        snapshot = self.snapshot()
+        if self._pairing_ready(snapshot):
+            return snapshot
+        try:
+            await asyncio.wait_for(self.lock.acquire(), timeout=PAIRING_LOCK_TIMEOUT_SECONDS)
+        except TimeoutError as exc:
+            raise HTTPException(409, "The companion gateway is still starting. Try creating the QR again in a few seconds.") from exc
+        try:
+            if GUARD.cooldown_active():
+                raise HTTPException(409, "Pairing is paused during the security cooldown")
+            snapshot = self.snapshot()
+            if self._pairing_ready(snapshot):
+                return snapshot
+            config = self.config()
+            if not config.get("enabled"):
+                config.update(enabled=True, remote=False)
+                with database() as db:
+                    put(db, "network", "config", config)
+            try:
+                await asyncio.wait_for(self.ensure_gateway_listening(), timeout=PAIRING_GATEWAY_TIMEOUT_SECONDS)
+            except TimeoutError as exc:
+                raise HTTPException(504, "The companion gateway did not become ready in time. Try creating the QR again.") from exc
+            snapshot = self.snapshot()
+            if not snapshot.get("endpoints") or not snapshot.get("server_pin"):
+                raise HTTPException(409, "Connect this desktop to Wi-Fi or Ethernet, then generate the pairing QR again")
+            return snapshot
+        finally:
+            self.lock.release()
 
     async def stop_gateway(self, beacons: bool = True):
         if beacons:
@@ -187,7 +240,9 @@ class Connectivity:
 
     async def start_lan_beacon(self):
         try:
-            await self.lan_beacon.start(lambda: public_beacon_payload(self.snapshot()))
+            await self.lan_beacon.start(
+                lambda peer="": public_beacon_payload(self.snapshot(), prefer_host=peer or "")
+            )
         except Exception:
             pass
 
@@ -197,33 +252,8 @@ class Connectivity:
         except Exception:
             pass
 
-    async def release_mapping(self):
-        from .wan_forward import REVERSE_TUNNEL
-
-        if self.router:
-            try:
-                await asyncio.to_thread(unmap_router, self.router, self.marker)
-            except Exception:
-                pass  # Finite lease expires if the router is unavailable during shutdown.
-            self.router = None
-        if self.natpmp_gateway:
-            try:
-                lan = next(iter(lan_hosts()), "")
-                if self.pcp_nonce:
-                    from .pcp import delete_pcp
-
-                    await asyncio.to_thread(delete_pcp, self.natpmp_gateway, lan, self.pcp_nonce)
-                else:
-                    from .natpmp import delete_natpmp
-
-                    await asyncio.to_thread(delete_natpmp, self.natpmp_gateway, lan)
-            except Exception:
-                pass
-            self.natpmp_gateway = None
-            self.pcp_nonce = None
-        await REVERSE_TUNNEL.stop()
-
     async def on_security_cooldown(self):
+        await self.release_mapping()
         await self.stop_gateway()
         self.report(
             state="cooldown",
@@ -251,31 +281,70 @@ class Connectivity:
 
     async def start_gateway(self, identity, beacons: bool = True):
         from ..config import load_settings
-        if self.server and self.server_task and not self.server_task.done() and self.server.started:
+        from .remote_access import TAILSCALE_CGNAT, tailscale_status
+        from .wan_forward import is_rfc1918_ipv4
+
+        config = self.config()
+        sources = await asyncio.to_thread(lan_hosts) if config.get("enabled") else []
+        hosts = ["127.0.0.1"]
+        for candidate in sources:
+            if is_rfc1918_ipv4(candidate):
+                hosts.append(str(ipaddress.IPv4Address(candidate)))
+        if config.get("enabled") and config.get("remote") and config.get("tailscale", True):
+            status = await asyncio.to_thread(tailscale_status)
+            if status.get("running"):
+                for candidate in status.get("ips", []):
+                    try:
+                        address = ipaddress.IPv4Address(candidate)
+                    except (ValueError, TypeError):
+                        continue
+                    if address in TAILSCALE_CGNAT:
+                        hosts.append(str(address))
+        selected = tuple(dict.fromkeys(hosts))
+        if (self.server and self.server_task and not self.server_task.done()
+                and self.server.started and self._gateway_hosts == selected):
             return
         await self.stop_gateway(beacons=beacons)
-        # Bind ourselves so port conflicts raise OSError instead of Uvicorn's SystemExit.
-        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        # Pre-bind explicit approved interfaces, never an all-interface listener.
+        listeners = []
         addr_in_use = getattr(errno, "WSAEADDRINUSE", 10048)
+        addr_not_available = {errno.EADDRNOTAVAIL, getattr(errno, "WSAEADDRNOTAVAIL", 10049)}
+        bound = []
         try:
-            listener.bind(("0.0.0.0", PORT))
-            listener.listen(128)
-            listener.setblocking(False)
+            for host in selected:
+                listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                listeners.append(listener)
+                try:
+                    listener.bind((host, PORT))
+                except OSError as exc:
+                    if host == "127.0.0.1" or not ({exc.errno, getattr(exc, "winerror", None)} & addr_not_available):
+                        raise
+                    # An address may disappear between discovery and the bind.
+                    listeners.pop().close()
+                    continue
+                bound.append(host)
+                listener.listen(128)
+                listener.setblocking(False)
             try:
-                from .wan_forward import ensure_private_firewall_4781
+                from .wan_forward import ensure_companion_firewall
 
-                fw = await asyncio.to_thread(ensure_private_firewall_4781)
-                self.report(firewall_4781=fw)
-                if str(fw).startswith("failed"):
-                    self.report(limitation=f"Windows firewall did not allow inbound TCP 4781 ({fw})")
+                fw = await asyncio.to_thread(ensure_companion_firewall)
+                tcp = str(fw.get("tcp_4781") or "")
+                udp = str(fw.get("udp_4782") or "")
+                self.report(firewall_4781=tcp, firewall_4782=udp)
+                if tcp.startswith("failed"):
+                    self.report(limitation=f"Windows firewall did not allow inbound TCP 4781 ({tcp})")
+                elif udp.startswith("failed"):
+                    self.report(limitation=f"Windows firewall did not allow inbound UDP 4782 ({udp})")
             except Exception as exc:
-                self.report(firewall_4781="error", limitation=f"Windows firewall helper failed: {exc}"[:240])
+                self.report(firewall_4781="error", firewall_4782="error", limitation=f"Windows firewall helper failed: {exc}"[:240])
             settings = load_settings()
             config = uvicorn.Config(gateway_app(f"http://127.0.0.1:{settings.bind_port}"),
                 ssl_keyfile=identity["key"], ssl_certfile=identity["certificate"],
                 proxy_headers=False, access_log=False, limit_concurrency=32, log_level="warning")
             self.server = EmbeddedServer(config)
-            self.server_task = asyncio.create_task(self.server.serve(sockets=[listener]))
+            self.server_task = asyncio.create_task(self.server.serve(sockets=listeners))
+            self._gateway_hosts = tuple(bound)
             for _ in range(100):
                 if self.server_task.done():
                     await self.server_task
@@ -285,8 +354,9 @@ class Connectivity:
                 await asyncio.sleep(.05)
             raise TimeoutError("Mobile listener did not start")
         except OSError as exc:
-            listener.close()
-            if exc.errno in (errno.EADDRINUSE, addr_in_use):
+            for listener in listeners:
+                listener.close()
+            if exc.errno in (errno.EADDRINUSE, addr_in_use) and len(listeners) == 1:
                 try:
                     await self.probe(f"https://127.0.0.1:{PORT}", identity)
                     await self._attach_external_gateway()
@@ -295,37 +365,50 @@ class Connectivity:
                     pass
             raise
         except BaseException:
-            listener.close()
+            for listener in listeners:
+                listener.close()
             raise
+
+    async def probe_health(self, endpoint, identity):
+        """RFC-0215 reachability self-test against the unauthenticated health route."""
+        context = ssl.create_default_context(cafile=identity["certificate"])
+        async with httpx.AsyncClient(verify=context, timeout=4, trust_env=False, follow_redirects=False) as client:
+            result = await client.get(endpoint + "/api/companion/health", headers=_self_test_headers(endpoint))
+        if result.status_code != 200 or result.json().get("ok") is not True:
+            raise RuntimeError(f"health returned {result.status_code}")
 
     async def probe(self, endpoint, identity):
         context = ssl.create_default_context(cafile=identity["certificate"])
         async with httpx.AsyncClient(verify=context, timeout=4, trust_env=False, follow_redirects=False) as client:
-            result = await client.get(endpoint + "/api/companion/models")
+            result = await client.get(endpoint + "/api/companion/models", headers=_self_test_headers(endpoint))
         if result.status_code != 401:
             raise RuntimeError("Mobile gateway is not enforcing device authentication or desktop API is unavailable")
 
     def _lan_endpoints(self, hosts: list[str]) -> list[str]:
-        return [f"https://{host}:{PORT}" for host in hosts]
+        from .wan_forward import is_rfc1918_ipv4
+
+        endpoints = []
+        for host in hosts:
+            if not host:
+                continue
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
+                endpoints.append(f"https://{host}:{PORT}")
+                continue
+            if is_rfc1918_ipv4(host):
+                endpoints.append(f"https://{host}:{PORT}")
+        return endpoints
 
     async def ensure_gateway_listening(self):
         if GUARD.cooldown_active():
             return
         hosts = await asyncio.to_thread(lan_hosts)
-        relay = os.environ.get("JARVIS_RELAY_ENDPOINT", "")
-        relay_host = ""
-        if relay:
-            try:
-                relay_host = urlsplit(origin(relay)).hostname or ""
-                if relay_host:
-                    hosts.append(relay_host)
-            except ValueError:
-                relay_host = ""
         identity = await asyncio.to_thread(server_identity, hosts)
         self.identity = identity
         await self.start_gateway(identity)
         await self.probe(f"https://127.0.0.1:{PORT}", identity)
-        endpoints = self._lan_endpoints([host for host in hosts if host and host != self.public_ip and host != relay_host])
+        endpoints = self._lan_endpoints([host for host in hosts if host])
         self.report(
             state="listening",
             activity="Companion TLS gateway listening on port 4781",
@@ -354,238 +437,105 @@ class Connectivity:
         self.report(server_pin=identity["server_pin"])
         return identity
 
+    async def _remote_endpoints(self, config) -> list[str]:
+        """Tailscale is the only off-LAN path (RFC-0215)."""
+        if not config.get("remote"):
+            self.report(tailscale=None)
+            return []
+        from .remote_access import tailscale_status
+
+        status = await asyncio.to_thread(tailscale_status)
+        self.report(tailscale=status)
+        if config.get("tailscale", True) is False:
+            return []
+        if not status.get("running"):
+            self.report(limitation=status.get("hint") or "Tailscale is not connected on this PC")
+        return list(status.get("endpoints") or [])
+
     async def apply_remote(self, config):
-        """Prepare connection: port-forward lease and relay only (gateway already listens)."""
+        """Advertise LAN endpoints, plus Tailscale when the owner switched remote access on."""
+        if config.get("connection_mode") == "public_forward" and config.get("remote"):
+            await self.apply_public_forward(config)
+            await self._self_test(config, list(self.state.get("endpoints") or []))
+            return
         await self.release_mapping()
         self.remote_prepared = False
-        if not config["enabled"]:
-            self.report(
-                limitation="",
-                router="disabled",
-                remote_verified=False,
-            )
-            if self.identity:
-                hosts = await asyncio.to_thread(lan_hosts)
-                self.report(endpoints=self._lan_endpoints(hosts))
-            return
-        self.report(activity="Finding phone-reachable addresses", router="disabled", limitation="", remote_verified=False)
-        router, public_ip = None, None
         hosts = await asyncio.to_thread(lan_hosts)
-        relay = os.environ.get("JARVIS_RELAY_ENDPOINT", "") if config["remote"] else ""
         endpoints = self._lan_endpoints(hosts)
-        wan_path = ""
+        if not config["enabled"]:
+            self.report(limitation="", endpoints=endpoints if self.identity else [], reachability=[], tailscale=None)
+            return
+        self.report(activity="Finding phone-reachable addresses", limitation="")
         try:
-            relay = origin(relay) if relay else ""
-            if relay:
-                hosts.append(urlsplit(relay).hostname)
-            if config["remote"]:
-                from .wan_forward import wan_settings_from_config
-
-                wan = wan_settings_from_config(config)
-                method = wan["wan_method"]
-                self.report(activity="Checking router support for encrypted remote access", router="discovering")
-                if method in {"auto", "upnp"}:
-                    try:
-                        try:
-                            router, public_ip = await asyncio.to_thread(
-                                router_candidate,
-                                wan.get("gateway_username") or "",
-                                wan.get("gateway_password") or "",
-                            )
-                        except TypeError:
-                            router, public_ip = await asyncio.to_thread(router_candidate)
-                        hosts.append(public_ip)
-                    except Exception as exc:
-                        self.report(router="unavailable", limitation=str(exc)[:240])
-                        router, public_ip = None, None
             if not self.identity or GUARD.cooldown_active():
                 await self.ensure_gateway_listening()
             identity = self.identity
             if not identity:
                 raise RuntimeError("Companion gateway is not listening")
             await self.probe(f"https://127.0.0.1:{PORT}", identity)
-            relay_hostname = urlsplit(relay).hostname if relay else None
-            endpoints = self._lan_endpoints([host for host in hosts if host != public_ip and host != relay_hostname])
-            self.report(local_verified=True, server_pin=identity["server_pin"], endpoints=endpoints)
+            for item in await self._remote_endpoints(config):
+                if item not in endpoints:
+                    endpoints.append(item)
+            await self.cover_phone_dial_hosts(*endpoints)
+            self.report(local_verified=True, server_pin=self.identity["server_pin"], endpoints=endpoints)
             await self.start_lan_beacon()
-            wan_path = ""
-            inner_wan_unusable = False
-            from .wan_forward import mapped_address_is_egress
-
-            double_nat_limit = (
-                "Router mapping is not this network's public IPv4 (typical of double NAT). "
-                "Inner-router forwards will not reach a phone off this LAN; trying the next owner method."
-            )
-            if router:
-                self.report(activity="Requesting a one-hour lease for the TLS gateway")
-                try:
-                    await asyncio.to_thread(map_router, router, config["marker"])
-                    if not await asyncio.to_thread(mapped_address_is_egress, public_ip):
-                        await asyncio.to_thread(unmap_router, router, config["marker"])
-                        self.router = None
-                        inner_wan_unusable = True
-                        self.report(router="unavailable", limitation=double_nat_limit)
-                    else:
-                        self.router, self.marker = router, config["marker"]
-                        self.public_ip = public_ip
-                        endpoints.append(f"https://{public_ip}:{PORT}")
-                        wan_path = "upnp"
-                        self.report(router="mapped", wan_path=wan_path, limitation="Router lease created; internet reachability still needs verification from outside this network")
-                except Exception as exc:
-                    await asyncio.to_thread(unmap_router, router, config["marker"])
-                    self.router = None
-                    self.report(router="unavailable", limitation=str(exc)[:240])
-            if config["remote"] and not self.router and not inner_wan_unusable and method in {"auto", "upnp"}:
-                from .wan_forward import default_gateway_ipv4
-
-                gw = ""
-                lan_ip = (hosts[0] if hosts else "") or ""
-                try:
-                    gw = default_gateway_ipv4()
-                except Exception as exc:
-                    prior = self.state.get("limitation") or ""
-                    extra = str(exc)[:240]
-                    self.report(limitation=(f"{prior} {extra}").strip() if prior else extra)
-                if gw:
-                    self.report(activity="Trying NAT-PMP on this PC's default gateway for TCP 4781")
-                    try:
-                        from .natpmp import apply_natpmp
-
-                        public_ip = await asyncio.to_thread(apply_natpmp, gw, lan_ip)
-                        if not await asyncio.to_thread(mapped_address_is_egress, public_ip):
-                            inner_wan_unusable = True
-                            self.natpmp_gateway = None
-                            self.report(router="unavailable", limitation=double_nat_limit)
-                        else:
-                            self.natpmp_gateway = gw
-                            self.pcp_nonce = None
-                            self.public_ip = public_ip
-                            endpoints.append(f"https://{public_ip}:{PORT}")
-                            wan_path = "natpmp"
-                            self.report(
-                                router="mapped",
-                                wan_path=wan_path,
-                                limitation="NAT-PMP lease created; internet reachability still needs verification from outside this network",
-                            )
-                    except Exception as nat_exc:
-                        self.report(activity="Trying PCP MAP on this PC's default gateway for TCP 4781")
-                        try:
-                            from .pcp import apply_pcp
-
-                            public_ip, nonce = await asyncio.to_thread(apply_pcp, gw, lan_ip, None)
-                            if not await asyncio.to_thread(mapped_address_is_egress, public_ip):
-                                inner_wan_unusable = True
-                                self.natpmp_gateway = None
-                                self.pcp_nonce = None
-                                self.report(router="unavailable", limitation=double_nat_limit)
-                            else:
-                                self.natpmp_gateway = gw
-                                self.pcp_nonce = nonce
-                                self.public_ip = public_ip
-                                endpoints.append(f"https://{public_ip}:{PORT}")
-                                wan_path = "pcp"
-                                self.report(
-                                    router="mapped",
-                                    wan_path=wan_path,
-                                    limitation="PCP lease created; internet reachability still needs verification from outside this network",
-                                )
-                        except Exception as pcp_exc:
-                            prior = self.state.get("limitation") or ""
-                            extra = f"{nat_exc}; {pcp_exc}"[:240]
-                            self.report(limitation=(f"{prior} {extra}").strip() if prior else extra)
-            if config["remote"] and not wan_path:
-                from .wan_forward import apply_gateway_ssh, apply_ssh_reverse, gateway_ssh_configured, wan_settings_from_config
-
-                wan = wan_settings_from_config(config)
-                method = wan["wan_method"]
-                lan_ip = (hosts[0] if hosts else "") or ""
-                if (
-                    not inner_wan_unusable
-                    and method in {"auto", "gateway_ssh"}
-                    and gateway_ssh_configured(wan)
-                ):
-                    self.report(activity="Logging into the owner gateway over SSH to map TCP 4781")
-                    try:
-                        public_host = wan.get("wan_public_host") or public_ip or ""
-                        if not public_host:
-                            try:
-                                from .wan_forward import lookup_egress_ipv4
-
-                                public_host = await asyncio.to_thread(lookup_egress_ipv4)
-                            except Exception:
-                                public_host = ""
-                        mapped, detail = await apply_gateway_ssh(wan, lan_ip, public_host=str(public_host or ""))
-                        wan_path = "gateway_ssh"
-                        if mapped:
-                            endpoints.append(mapped)
-                        self.report(router="mapped", wan_path=wan_path, limitation=detail)
-                    except Exception as exc:
-                        self.report(router="unavailable", limitation=str(exc)[:240])
-                if not wan_path and method in {"auto", "ssh_reverse"} and wan["ssh_host"] and wan["ssh_user"]:
-                    self.report(activity="Opening an SSH reverse tunnel for companion TLS")
-                    try:
-                        mapped = await apply_ssh_reverse(wan)
-                        endpoints.append(mapped)
-                        wan_path = "ssh_reverse"
-                        prior = self.state.get("limitation") or ""
-                        detail = "SSH reverse tunnel is up; the phone should use the SSH host on TCP 4781"
-                        self.report(
-                            router="tunneled",
-                            wan_path=wan_path,
-                            limitation=(f"{prior} {detail}").strip() if prior else detail,
-                        )
-                    except Exception as exc:
-                        self.report(router="unavailable", limitation=str(exc)[:240])
-            if config.get("remote"):
-                from .wan_forward import companion_wan_origin, is_public_dial_host
-
-                named = str(config.get("wan_public_host") or "").strip()
-                if is_public_dial_host(named):
-                    origin_name = companion_wan_origin(named)
-                    if origin_name not in endpoints:
-                        endpoints.append(origin_name)
-            await self.cover_phone_dial_hosts(
-                *endpoints,
-                relay,
-                str(public_ip or ""),
-                str(self.public_ip or ""),
-            )
-            identity = self.identity or identity
-            if relay:
-                try:
-                    await self.probe(relay, identity)
-                    endpoints.append(relay)
-                    self.report(remote_verified=True)
-                except Exception:
-                    self.report(limitation="Configured relay did not reach this gateway; check relay service and credentials")
-            if config["remote"] and not relay and not self.router and not wan_path:
-                prior = self.state.get("limitation") or ""
-                named = str(config.get("wan_public_host") or "").strip()
-                if named:
-                    extra = (
-                        " Automatic router mapping was not created. Using the owner public hostname; "
-                        "confirm the router forwards TCP 4781 to this PC."
-                    )
-                else:
-                    extra = (
-                        " No UPnP, NAT-PMP, or PCP lease, gateway SSH, SSH reverse tunnel, or hosted relay is ready. "
-                        "Set SSH reverse-tunnel or OpenWrt gateway credentials, or JARVIS_RELAY_ENDPOINT."
-                    )
-                self.report(limitation=(prior + extra).strip())
             self.remote_prepared = True
+            await self._self_test(config, endpoints)
             self.report(
                 state="ready",
                 activity="Secure connection prepared" if endpoints else "No phone-reachable address found; connect this desktop to a local network",
                 endpoints=endpoints,
-                next_renewal_at=time.time() + 1200,
             )
         except Exception as exc:
-            await self.release_mapping()
+            log.warning("Companion connection setup failed: %s", exc)
             self.report(state="failed", activity=str(exc)[:300], endpoints=endpoints, local_verified=bool(self.server_task))
 
-    async def apply(self, config):
-        """Backward-compatible entry: refresh remote access without stopping LAN listen."""
-        await self.apply_remote(config)
+    async def _self_test(self, config, endpoints: list[str]) -> None:
+        from .remote_access import exposure_summary, ordered_entries, self_test
+
+        entries = ordered_entries(endpoints, allow_public=config.get("connection_mode") == "public_forward" and bool(config.get("remote")))
+        identity = self.identity
+
+        async def _probe(url: str):
+            await self.probe_health(url, identity)
+
+        results = await self_test(entries, _probe) if identity else []
+        summary = exposure_summary(bool(config.get("remote")), entries)
+        if summary != self.state.get("exposure"):
+            (log.warning if config.get("remote") else log.info)(summary)
+        self.report(reachability=results, exposure=summary)
+
+    def _merge_live_lan_endpoints(self, live: list[str], current: list[str]) -> list[str]:
+        """Keep Tailscale origins; replace stale RFC1918 dials with this PC's current LAN IPs."""
+        from .wan_forward import is_rfc1918_ipv4
+
+        live_set = set(live)
+        kept: list[str] = []
+        for endpoint in current:
+            host = dial_host(endpoint)
+            if is_rfc1918_ipv4(host) and endpoint not in live_set:
+                continue
+            if endpoint not in kept:
+                kept.append(endpoint)
+        merged: list[str] = []
+        for endpoint in live:
+            if endpoint not in merged:
+                merged.append(endpoint)
+        for endpoint in kept:
+            if endpoint not in merged:
+                merged.append(endpoint)
+        return merged
+
+    async def _refresh_endpoints(self) -> None:
+        """Track LAN address and Tailscale changes so paired phones get them via /connection."""
+        config = self.config()
+        hosts = await asyncio.to_thread(lan_hosts)
+        live = self._lan_endpoints(hosts) + await self._remote_endpoints(config)
+        current = list(self.state.get("endpoints") or [])
+        if sorted(live) != sorted(current):
+            await self.cover_phone_dial_hosts(*live)
+            self.report(endpoints=live)
+            await self._self_test(config, live)
 
     async def run(self):
         GUARD.bind_connectivity(self)
@@ -601,61 +551,27 @@ class Connectivity:
                             cooldown_remaining_seconds=GUARD.cooldown_remaining_seconds(),
                         )
                     else:
-                        from .wan_forward import REVERSE_TUNNEL, apply_ssh_reverse, wan_settings_from_config
-
                         if not self.server_task or self.server_task.done():
                             try:
                                 await self.ensure_gateway_listening()
                             except Exception as exc:
+                                log.warning("Companion gateway failed to start: %s", exc)
                                 self.report(state="failed", activity=str(exc)[:300])
                         config = self.config()
-                        if config["enabled"]:
-                            tunnel_dead = self.state.get("wan_path") == "ssh_reverse" and not REVERSE_TUNNEL.alive()
-                            if self.state.get("state") == "cooldown":
-                                pass
-                            elif self.state.get("state") != "ready" or not self.remote_prepared:
+                        if config["enabled"] and self.state.get("state") != "cooldown":
+                            try:
+                                if self.state.get("state") != "ready" or not self.remote_prepared:
+                                    await self.apply_remote(config)
+                                elif config.get("connection_mode") == "public_forward" and config.get("remote"):
+                                    if time.time() >= self.state.get("next_renewal_at", 0):
+                                        await self._renew_wan_mapping(config)
+                                    else:
+                                        await self._refresh_lan_dial_endpoints()
+                                else:
+                                    await self._refresh_endpoints()
+                            except Exception as exc:
+                                log.warning("Companion endpoint refresh failed: %s", exc)
                                 await self.apply_remote(config)
-                            elif tunnel_dead:
-                                try:
-                                    mapped = await apply_ssh_reverse(wan_settings_from_config(config))
-                                    endpoints = list(self.state.get("endpoints") or [])
-                                    if mapped not in endpoints:
-                                        endpoints.append(mapped)
-                                    self.report(
-                                        router="tunneled",
-                                        wan_path="ssh_reverse",
-                                        endpoints=endpoints,
-                                        limitation="SSH reverse tunnel reconnected",
-                                        next_renewal_at=time.time() + 1200,
-                                    )
-                                except Exception:
-                                    await self.apply_remote(config)
-                            elif time.time() >= self.state.get("next_renewal_at", 0):
-                                try:
-                                    await self.probe(f"https://127.0.0.1:{PORT}", self.identity)
-                                    if self.router:
-                                        if await asyncio.to_thread(self.router.externalipaddress) != self.public_ip:
-                                            raise RuntimeError("Router address changed")
-                                        await asyncio.to_thread(map_router, self.router, self.marker)
-                                    elif self.natpmp_gateway:
-                                        lan = next(iter(lan_hosts()), "")
-                                        if self.pcp_nonce:
-                                            from .pcp import apply_pcp
-
-                                            public_ip, nonce = await asyncio.to_thread(
-                                                apply_pcp, self.natpmp_gateway, lan, self.pcp_nonce
-                                            )
-                                            self.pcp_nonce = nonce
-                                        else:
-                                            from .natpmp import apply_natpmp
-
-                                            public_ip = await asyncio.to_thread(apply_natpmp, self.natpmp_gateway, lan)
-                                        if public_ip != self.public_ip:
-                                            raise RuntimeError("Mapped public address changed")
-                                        self.public_ip = public_ip
-                                    self.report(next_renewal_at=time.time() + 1200)
-                                except Exception:
-                                    await self.apply_remote(config)
                 await asyncio.sleep(30)
         finally:
             await self.release_mapping()

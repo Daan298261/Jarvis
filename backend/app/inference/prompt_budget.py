@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Iterable
 
 from ..agent.compaction import compact_history
-from ..agent.context_policy import CONTEXT_LONG, CONTEXT_NORMAL, CONTEXT_SIMPLE, profile_cap
+from ..agent.context_policy import CONTEXT_LONG, CONTEXT_NORMAL, CONTEXT_SIMPLE, CONTEXT_XL, profile_cap
 from ..config import AppSettings
 from .context_window import CHARS_PER_TOKEN, is_n_keep_overflow
 from .inference_prompt import inference_message_text
@@ -59,13 +60,29 @@ class ModelCapacityExceeded(Exception):
         super().__init__(context_capacity_error(budget))
 
 
-def context_capacity_error(budget: PromptBudget) -> str:
-    return (
-        "Context capacity exceeded after compact/expand recovery: "
-        f"required_context={budget.required_context} tokens, "
+def context_capacity_error(budget: PromptBudget, *, server_error: str = "") -> str:
+    heading = "Context capacity exceeded after compact/expand recovery: "
+    if server_error and budget.required_context <= budget.active_context:
+        heading = "Inference server rejected context despite the local token estimate: "
+    detail = (
+        heading + f"required_context={budget.required_context} tokens, "
         f"active_context={budget.active_context}, profile_cap={budget.profile_cap} "
         f"(pressure={budget.pressure:.2f})."
     )
+    return detail + (f" Server response: {server_error[:1000]}" if server_error else "")
+
+
+def server_context_limit(exc: BaseException) -> int | None:
+    """Accept explicit loaded limits, never a request's token count."""
+    text = f"{exc} {getattr(exc, 'body', '')} {getattr(exc, 'message', '')}"
+    for pattern in (
+        r"loaded with (?:a )?context (?:length|size)(?: of)?(?: only)?\s*[:=]?\s*(\d+)",
+        r"maximum context length is\s*(\d+)",
+    ):
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match and int(match.group(1)) > 0:
+            return int(match.group(1))
+    return None
 
 
 _OVERFLOW_MARKERS = (
@@ -78,6 +95,8 @@ _OVERFLOW_MARKERS = (
 
 
 def is_context_overflow(exc: BaseException) -> bool:
+    if server_context_limit(exc) is not None:
+        return True
     if is_n_keep_overflow(getattr(exc, "body", None)) or is_n_keep_overflow(exc):
         return True
     text = str(exc).lower()
@@ -98,7 +117,9 @@ def estimate_text_tokens(text: str, *, chars_per_token: int = CHARS_PER_TOKEN) -
     """Conservative fallback when no backend tokenizer is available."""
     if not text:
         return 0
-    return max(1, len(text) // max(1, chars_per_token))
+    ascii_count = len(text.encode("ascii", errors="ignore"))
+    non_ascii_bytes = len(text.encode("utf-8")) - ascii_count
+    return max(1, ascii_count // max(1, chars_per_token) + non_ascii_bytes)
 
 
 def estimate_messages_tokens(messages: Iterable[ChatMessage]) -> int:
@@ -156,7 +177,7 @@ def choose_context_window(required: int, cap: int, current: int) -> int:
     current = max(0, int(current or 0))
     required = max(1, int(required or 0))
     chosen = current
-    for tier in (CONTEXT_SIMPLE, CONTEXT_NORMAL, CONTEXT_LONG):
+    for tier in (CONTEXT_SIMPLE, CONTEXT_NORMAL, CONTEXT_LONG, CONTEXT_XL):
         if tier < required:
             continue
         if tier > cap:
@@ -247,7 +268,20 @@ async def prepare_inference(
             budget = calculate_prompt_budget(messages, tools, profile=profile, max_tokens=max_tokens, active_context=manager.live_context_size())
             if budget.pressure < PRESSURE_EXPAND_OK:
                 return PreparedInference(messages, tools, profile, budget)
-        if budget.required_context > profile_cap(profile) and budget.pressure >= PRESSURE_EXPAND_OK:
+        if budget.pressure >= PRESSURE_EXPAND_OK:
+            from .large_input import reduce_user_text
+            # Reserve schemas, output, identity, and non-user turns before reducing user text.
+            user_tokens = sum(estimate_text_tokens(m.content) for m in messages
+                              if m.role == "user" and isinstance(m.content, str))
+            fixed = budget.required_context - user_tokens
+            available = int(manager.live_context_size() * 0.75) - fixed
+            if available > 512:
+                messages = await reduce_user_text(messages, provider=getattr(manager, "provider", None),
+                                                 max_chars=available * CHARS_PER_TOKEN,
+                                                 context=manager.live_context_size())
+                budget = calculate_prompt_budget(messages, tools, profile=profile, max_tokens=max_tokens,
+                                                 active_context=manager.live_context_size())
+        if budget.required_context > budget.active_context:
             raise ModelCapacityExceeded(budget)
 
     return PreparedInference(messages, tools, profile, budget)

@@ -15,7 +15,7 @@ from typing import Any, Literal
 
 import yaml
 
-from ..config import data_dir
+from ..config import data_dir, resolved_data_sidecar_dir
 
 WIKI_LINK_RE = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]")
 MD_LINK_RE = re.compile(r"\[([^\]]*)\]\(([^)]+)\)")
@@ -138,7 +138,12 @@ def _vault_meta_path() -> Path:
 
 
 def _index_path() -> Path:
-    path = data_dir() / "obsidian-index"
+    path = resolved_data_sidecar_dir(
+        "obsidian-index",
+        local=data_dir() / "obsidian-index",
+        markers=("lexical.json",),
+        need_bytes=256 * 1024**2,
+    )
     path.mkdir(parents=True, exist_ok=True)
     return path / "lexical.json"
 
@@ -357,6 +362,15 @@ def _rel_markdown_path(root: Path, path: Path) -> str | None:
     return rel.as_posix()
 
 
+def inside_vault(root: Path, path: Path) -> bool:
+    """True when ``path`` (symlinks followed) stays under the vault root."""
+    try:
+        path.resolve().relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def _iter_markdown_files(root: Path) -> list[Path]:
     files: list[Path] = []
     for child in root.rglob("*"):
@@ -367,7 +381,7 @@ def _iter_markdown_files(root: Path) -> list[Path]:
 
 def parse_note_file(root: Path, path: Path) -> NoteIndexEntry | None:
     rel = _rel_markdown_path(root, path)
-    if rel is None:
+    if rel is None or not inside_vault(root, path):
         return None
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
@@ -395,7 +409,7 @@ def index_file(rel_path: str) -> NoteIndexEntry | None:
     if root is None:
         return None
     path = (root / rel_path).resolve()
-    if not path.is_file():
+    if not path.is_file() or not inside_vault(root, path):
         with _lock:
             notes = _load_index()
             notes.pop(rel_path.replace("\\", "/"), None)
@@ -464,7 +478,13 @@ def _init_managed_layout(root: Path) -> None:
 
 
 def default_vault_path() -> Path:
-    return data_dir() / "vault"
+    """`data/vault`, or extra-drive `Jarvis/runtime/vault` when C: cannot fit."""
+    return resolved_data_sidecar_dir(
+        "vault",
+        local=data_dir() / "vault",
+        markers=(".obsidian", "Home", "Projects", "_Config"),
+        need_bytes=1024**3,
+    )
 
 
 def ensure_default_vault(*, configured_path: str = "", init_layout: bool = True) -> dict[str, Any]:
@@ -482,7 +502,7 @@ def ensure_default_vault(*, configured_path: str = "", init_layout: bool = True)
     use_layout = init_layout
     raw = (configured_path or "").strip()
     if raw:
-        candidate = Path(raw).expanduser()
+        candidate = resolve_vault_scope(raw)
         if candidate.exists() and not candidate.is_dir():
             candidate = default_vault_path()
             use_layout = True
@@ -497,8 +517,21 @@ def ensure_default_vault(*, configured_path: str = "", init_layout: bool = True)
     return {**result, "created": True, "vault_path": str(Path(candidate).expanduser().resolve())}
 
 
+def resolve_vault_scope(vault_path: str) -> Path:
+    from ..config import LOCAL_NETWORK_SCOPE, live_allowed_directories, load_settings
+    from ..tools.safety import resolve_allowed_path
+
+    roots = live_allowed_directories(load_settings().allowed_directories)
+    roots = [root for root in roots if root != LOCAL_NETWORK_SCOPE]
+    roots.extend((str(data_dir()), str(default_vault_path())))
+    try:
+        return resolve_allowed_path(vault_path, roots)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise ValueError("Vault must be inside an allowed directory") from exc
+
+
 def bind_vault(vault_path: str, *, init_layout: bool = False) -> dict[str, Any]:
-    resolved = Path(vault_path).expanduser().resolve()
+    resolved = resolve_vault_scope(vault_path)
     if not resolved.is_dir():
         raise ValueError(f"Vault path is not a directory: {vault_path}")
     if init_layout:
@@ -691,6 +724,8 @@ def read_note(rel_path: str) -> dict[str, Any]:
     if root is None:
         raise ValueError("Vault is not bound")
     path = (root / rel_path).resolve()
+    if not inside_vault(root, path):
+        raise ValueError(f"{rel_path} is outside the vault")
     if not path.is_file():
         raise FileNotFoundError(rel_path)
     text = path.read_text(encoding="utf-8", errors="replace")

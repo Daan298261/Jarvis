@@ -58,7 +58,7 @@ _GREETING_OR_ACK = re.compile(
     r"good\s+(morning|afternoon|evening)|"
     r"how are you(?:\s+doing)?|"
     r"nice to (?:meet|see) you"
-    r")\s*[!.?]*\s*$"
+    r")\s*[!.?]*$"
 )
 
 _CONSEQUENTIAL_HINTS = re.compile(
@@ -196,7 +196,7 @@ def decide_verification_admission(
         return VerificationAdmission(False, "too_short")
 
     # Cheap social turns skip before route classification (RFC-0167 low-risk).
-    if _GREETING_OR_ACK.match(prompt):
+    if _GREETING_OR_ACK.fullmatch(prompt):
         return VerificationAdmission(False, "greeting")
 
     kind = _resolve_route_kind(prompt, route_kind)

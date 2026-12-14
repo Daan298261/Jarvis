@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ..config import data_dir
+from ..config import data_dir, resolved_data_sidecar_dir
 from .loop import AGENT
 from .self_dev import kill_switch_active
 
@@ -17,7 +17,12 @@ logger = logging.getLogger("jarvis.queue")
 
 
 def queue_root() -> Path:
-    path = data_dir() / "queue"
+    path = resolved_data_sidecar_dir(
+        "queue",
+        local=data_dir() / "queue",
+        markers=("pending", "processed", "failed"),
+        need_bytes=256 * 1024**2,
+    )
     path.mkdir(parents=True, exist_ok=True)
     (path / "pending").mkdir(parents=True, exist_ok=True)
     (path / "processed").mkdir(parents=True, exist_ok=True)
@@ -50,7 +55,8 @@ def enqueue_prompt_file(
 
 
 def parse_queue_file(path: Path) -> dict[str, Any]:
-    text = path.read_text(encoding="utf-8").strip()
+    # PowerShell Set-Content often writes a UTF-8 BOM; utf-8-sig strips it.
+    text = path.read_text(encoding="utf-8-sig").strip()
     if path.suffix.lower() == ".json":
         data = json.loads(text)
         if not isinstance(data, dict) or "prompt" not in data:
@@ -76,6 +82,7 @@ class QueueWatcher:
         self.poll_interval = poll_interval
         self._running = False
         self._task: asyncio.Task | None = None
+        self._lock = asyncio.Lock()
 
     def start(self) -> None:
         if self._running:
@@ -102,10 +109,16 @@ class QueueWatcher:
         if kill_switch_active():
             logger.info("Kill switch active; leaving queued files in pending")
             return []
+        async with self._lock:
+            return await self._process_pending_locked()
+
+    async def _process_pending_locked(self) -> list[str]:
         root = queue_root()
         pending_dirs = [root / "pending"]
         processed_dir = root / "processed"
         failed_dir = root / "failed"
+        claim_dir = root / "claiming"
+        claim_dir.mkdir(parents=True, exist_ok=True)
         processed_tasks = []
 
         candidates: list[Path] = []
@@ -128,8 +141,17 @@ class QueueWatcher:
             if not filepath.exists():
                 continue
             ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            # Claim before create_task so startup + poll cannot double-ingest.
+            claimed = claim_dir / f"{ts}_{filepath.name}"
             try:
-                task_data = parse_queue_file(filepath)
+                os.replace(filepath, claimed)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                logger.warning("Failed to claim queue file %s: %s", filepath.name, exc)
+                continue
+            try:
+                task_data = parse_queue_file(claimed)
                 prompt = task_data["prompt"]
                 if not prompt:
                     raise ValueError("Prompt is empty")
@@ -142,16 +164,15 @@ class QueueWatcher:
                 )
                 logger.info("Ingested queued task %s from %s", task.id, filepath.name)
 
-                # Move to processed
-                dest = processed_dir / f"{ts}_{filepath.name}"
-                shutil.move(str(filepath), str(dest))
+                dest = processed_dir / claimed.name
+                shutil.move(str(claimed), str(dest))
                 processed_tasks.append(task.id)
             except Exception as exc:
                 logger.warning("Failed to process queue file %s: %s", filepath.name, exc)
                 try:
-                    dest = failed_dir / f"{ts}_{filepath.name}"
-                    shutil.move(str(filepath), str(dest))
-                    err_file = failed_dir / f"{ts}_{filepath.name}.err.txt"
+                    dest = failed_dir / claimed.name
+                    shutil.move(str(claimed), str(dest))
+                    err_file = failed_dir / f"{claimed.name}.err.txt"
                     err_file.write_text(str(exc), encoding="utf-8")
                 except Exception:
                     pass

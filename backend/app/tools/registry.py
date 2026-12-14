@@ -3,7 +3,7 @@ from __future__ import annotations
 import time
 from typing import Any, Callable
 
-from ..config import AppSettings, default_allowed_directories
+from ..config import AppSettings, live_allowed_directories
 from .apps import AppsTool
 from .base import Tool, ToolResult
 from .browser import BrowserTool
@@ -18,6 +18,7 @@ from .filesystem import FilesystemTool
 from .git_tools import GitTool
 from .interpreter import OpenInterpreterTool
 from .mcp_runtime import MCP, MCPProxyTool
+from .reverse_engineer import ReverseEngineerTool
 from .office import OfficeTool
 from .python_exec import PythonTool
 from .request_tools import RequestToolsTool
@@ -29,6 +30,7 @@ from .external_ingest import ExternalIngestTool
 from .internal_references import InternalReferencesTool
 from .web_fetch import WebFetchTool
 from .mobile_call import MobileCallTool
+from .mobile_apps import MobileAppsTool
 from .hexstrike_defensive import HexStrikeDefensiveTool
 from .hexstrike_operator import HexStrikeOperatorTool
 from .lta_folder import LtaProtectedFolderTool
@@ -36,7 +38,9 @@ from .rea_investigate import ReaInvestigateTool
 from .chat_projects import ChatProjectsTool
 from .vault_memory import VaultMemoryTool
 from .intelligence import IntelligenceTool
+from .blackgrid_studio import BlackGridStudioTool
 from .dcc_tools import BlenderTool, FreecadTool, OpenScadTool
+from .self_development import SelfDevelopmentTool
 
 
 class ToolRegistry:
@@ -45,34 +49,44 @@ class ToolRegistry:
         self.tools: dict[str, Tool] = {}
         self._init_tools()
 
+    def _live_context(self) -> dict[str, Any]:
+        """Re-union mounted drives on each tool call so a USB disk is usable without a settings save."""
+        ctx = self._context
+        allowed = live_allowed_directories(ctx.get("allowed_directories"))
+        if allowed != ctx.get("allowed_directories"):
+            ctx["allowed_directories"] = allowed
+        return ctx
+
     def _init_tools(self) -> None:
-        getter: Callable[[], dict[str, Any]] = lambda: self._context
+        getter: Callable[[], dict[str, Any]] = self._live_context
         items = [
             FilesystemTool(getter),
-            TerminalTool(),
-            PythonTool(),
+            TerminalTool(getter),
+            PythonTool(getter),
             BrowserTool(getter),
-            BrowserUseTool(),
+            BrowserUseTool(getter),
             CodeWorkerTool(getter),
             OpenInterpreterTool(getter),
-            DesktopTool(),
+            DesktopTool(getter),
             AppsTool(),
             OfficeTool(getter),
             GitTool(getter),
-            DockerTool(),
+            DockerTool(getter),
             WebFetchTool(getter),
             ExternalIngestTool(getter),
             InternalReferencesTool(),
-            ScreenshotTool(),
+            ScreenshotTool(getter),
             VerifyCodeTool(getter),
             RequestToolsTool(),
             ReadIngressTool(),
             RequestCapabilityTool(),
             MCPProxyTool(),
+            ReverseEngineerTool(getter),
             UFOTool(),
             CuaTool(),
             ReflexComputerUseTool(),
             MobileCallTool(),
+            MobileAppsTool(),
             HexStrikeDefensiveTool(getter),
             HexStrikeOperatorTool(getter),
             LtaProtectedFolderTool(getter),
@@ -80,9 +94,11 @@ class ToolRegistry:
             ChatProjectsTool(),
             VaultMemoryTool(),
             IntelligenceTool(),
+            SelfDevelopmentTool(),
             BlenderTool(getter),
             OpenScadTool(getter),
             FreecadTool(getter),
+            BlackGridStudioTool(),
         ]
         self.tools = {tool.name: tool for tool in items}
 
@@ -90,7 +106,7 @@ class ToolRegistry:
         self._context["exposure"] = exposure
 
     def apply_settings(self, settings: AppSettings) -> None:
-        allowed = settings.allowed_directories or default_allowed_directories()
+        allowed = live_allowed_directories(settings.allowed_directories)
         exposure = self._context.get("exposure")
         security_role = self._context.get("security_role")
         self._context = {
@@ -171,8 +187,18 @@ class ToolRegistry:
                 elif not tool.enabled:
                     result = ToolResult(False, "", error=f"Tool {name} is disabled")
                 else:
-                    if name == "read_ingress":
+                    if name == "reverse_engineer":
+                        result = await tool.execute(
+                            **arguments,
+                            _task_id=task_id or self._context.get("task_id"),
+                            _grant_id=self._context.get("approval_grant_id"),
+                        )
+                    elif name == "read_ingress":
                         result = await tool.execute(**arguments, _task_id=task_id)
+                    elif name == "self_development":
+                        # Away Mode / owner reorder verify the owner's own message in this task.
+                        result = await tool.execute(**arguments, _task_id=task_id or self._context.get("task_id"),
+                                                    _grant_id=self._context.get("approval_grant_id"))
                     else:
                         result = await tool.execute(**arguments)
         except Exception as exc:

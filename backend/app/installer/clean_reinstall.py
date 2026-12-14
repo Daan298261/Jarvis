@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import logging
 import os
@@ -145,6 +146,14 @@ def start_clean_reinstall_detached(
             "preview": preview,
         }
 
+    if setup_exe is not None:
+        return {
+            "status": "aborted",
+            "reason": "Installer overrides are not allowed. Use the locally registered installer.",
+            "log_paths": logs,
+            "preview": preview,
+        }
+
     script = clean_reinstall_script_path()
     force_stop = force_stop_script_path()
     if not script.is_file():
@@ -173,10 +182,16 @@ def start_clean_reinstall_detached(
             "preview": preview,
         }
 
-    write_status_file(status="running", exit_reason="")
+    if not preview.get("safe_install_dir") or not Path(str(install)).is_dir():
+        return {"status": "aborted", "reason": "No safe install directory.", "log_paths": logs, "preview": preview}
 
+    system_dir = ctypes.create_unicode_buffer(32768)
+    length = ctypes.windll.kernel32.GetSystemDirectoryW(system_dir, len(system_dir))
+    if not 0 < length < len(system_dir):
+        return {"status": "aborted", "reason": "Cannot find Windows PowerShell.", "log_paths": logs, "preview": preview}
+    powershell = Path(system_dir.value) / "WindowsPowerShell" / "v1.0" / "powershell.exe"
     args = [
-        "powershell.exe",
+        str(powershell),
         "-NoProfile",
         "-ExecutionPolicy",
         "Bypass",
@@ -188,29 +203,28 @@ def start_clean_reinstall_detached(
         "Portal",
         "-SkipConfirm",
     ]
-    setup_path = setup_exe or str(preview.get("setup_exe") or "")
-    if setup_path:
-        args.extend(["-SetupExePath", setup_path])
-
     creationflags = 0
     if hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
         creationflags |= subprocess.CREATE_NEW_PROCESS_GROUP  # type: ignore[attr-defined]
     if hasattr(subprocess, "DETACHED_PROCESS"):
         creationflags |= subprocess.DETACHED_PROCESS  # type: ignore[attr-defined]
 
+    write_status_file(status="running", exit_reason="")
     try:
         subprocess.Popen(  # noqa: S603
             args,
+            executable=str(powershell),
+            shell=False,
             cwd=str(install),
             creationflags=creationflags,
             close_fds=True,
         )
-    except OSError as exc:
+    except OSError:
         LOG.exception("clean reinstall launch failed")
         write_status_file(status="failed", exit_reason="setup-launch-failed")
         return {
             "status": "aborted",
-            "reason": str(exc),
+            "reason": "Windows could not start the reinstall helper. Check the installer log.",
             "log_paths": logs,
             "preview": preview,
         }

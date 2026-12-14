@@ -19,6 +19,7 @@ from .catalog_download import (
     desktop_projects_root,
     le_gated_roots,
     library_projects_path,
+    owner_project_roots,
     recorded_local_path,
     register_allowlisted_source,
 )
@@ -168,6 +169,9 @@ def _candidate_paths(member: MemberDef, state: dict[str, Any]) -> list[Path]:
     paths.append(repo_root() / "projects" / member.slug)
     paths.append(desktop_projects_root() / member.slug)
     paths.append(desktop_projects_root() / member.id)
+    for root in owner_project_roots():
+        paths.append(root / member.slug)
+        paths.append(root / member.id)
     seen: set[str] = set()
     ordered: list[Path] = []
     for path in paths:
@@ -528,8 +532,8 @@ def open_member_folder(member_id: str) -> dict[str, Any]:
             subprocess.run(["open", str(root)], check=False)
         else:
             subprocess.run(["xdg-open", str(root)], check=False)
-    except OSError as exc:
-        return {"ok": False, "detail": str(exc)[:200]}
+    except OSError:
+        return {"ok": False, "detail": "The folder could not be opened in the system file manager."}
     return {"ok": True, "detail": "Opened folder in the system file manager.", "path": str(root)}
 
 

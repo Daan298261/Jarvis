@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from app.inference.backends import LlamaCppBackend
 from app.inference.profiles import (
     PRIMARY_GGUF_REPO,
@@ -10,7 +12,18 @@ from app.inference.profiles import (
 )
 
 
-EXPECTED_PROFILES = {"bootstrap", "fast", "balanced", "quality", "expert", "ornith_9b", "ornith_35b"}
+EXPECTED_PROFILES = {
+    "bootstrap",
+    "fast",
+    "balanced",
+    "quality",
+    "expert",
+    "ornith_9b",
+    "ornith_35b",
+    "front_2b",
+    "front_08b",
+    "front_4b",
+}
 
 
 def test_declared_profiles_include_primary_expert_and_ornith_candidates():
@@ -43,7 +56,7 @@ def test_balanced_is_selective_thinking_32k_cap():
     assert balanced.thinking is True
     assert balanced.context_size == 32768
     assert resolve_profile("fast").thinking_mode == "off"
-    assert resolve_profile("fast").context_size == 8192
+    assert resolve_profile("fast").context_size == 16384
     assert resolve_profile("reliable").name == "quality"
 
 
@@ -106,22 +119,60 @@ def test_profile_gguf_lives_under_family_directory():
     assert "Qwen3.5-9B-abliterated-GGUF" in str(path)
 
 
-def test_unloaded_snapshot_uses_profile_context():
+@pytest.mark.parametrize("chosen,context", [("fast", 8192), ("balanced", 32768)])
+def test_unloaded_snapshot_uses_profile_context(chosen, context):
     import asyncio
 
     from app.config import AppSettings
     from app.inference.manager import InferenceManager
 
     mgr = InferenceManager()
-    settings = AppSettings()
+    settings = AppSettings(inference={"profile": chosen})
 
     async def _run():
         snap = await mgr.snapshot(settings)
         assert snap["loaded"] is False
         assert snap["family"] == "9b-abliterated"
-        assert snap["thinking_mode"] == "selective"
-        assert snap["context_size"] == 32768
+        assert snap["thinking_mode"] == PROFILES[chosen].thinking_mode
+        assert snap["context_size"] == context
         assert snap["vision"] is False
         assert {p["name"] for p in snap["profiles"]} == EXPECTED_PROFILES
 
     asyncio.run(_run())
+
+
+def test_profile_gguf_finds_weights_on_extra_volume(tmp_path, monkeypatch):
+    from app.inference import profiles as profiles_mod
+
+    models = tmp_path / "models"
+    extra = tmp_path / "D"
+    named = extra / "Models"
+    models.mkdir()
+    named.mkdir(parents=True)
+    usb = named / "Qwen3.5-27B-Q4_K_M.gguf"
+    usb.write_bytes(b"gguf")
+    projector = extra / "mmproj-F16.gguf"
+    projector.write_bytes(b"gguf")
+    clutter = extra / "Photos"
+    clutter.mkdir()
+    (clutter / "Qwen3.5-27B-Q4_K_M.gguf").write_bytes(b"gguf")
+    monkeypatch.setattr(profiles_mod, "models_dir", lambda: models)
+    monkeypatch.setattr("app.config.extra_volume_roots", lambda: [extra])
+
+    expert = PROFILES["expert"]
+    assert profile_gguf(expert) == usb
+    resolved = resolve_profile("expert")
+    assert resolved.name == "expert"
+    assert profile_gguf(resolved) == usb
+    assert profiles_mod.mmproj_path(expert) == projector
+
+
+def test_profile_from_gguf_path_keeps_absolute_file(tmp_path):
+    from app.inference.profiles import profile_from_gguf_path
+
+    gguf = tmp_path / "owner-model-Q4_K_M.gguf"
+    gguf.write_bytes(b"gguf")
+    profile = profile_from_gguf_path(gguf)
+    assert profile.absolute_path == str(gguf)
+    assert profile_gguf(profile) == gguf
+    assert profile.filename == gguf.name

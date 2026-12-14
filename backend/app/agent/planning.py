@@ -220,11 +220,18 @@ def is_weather_query(prompt: str) -> bool:
 def is_plain_conversation(prompt: str) -> bool:
     """Heuristic: casual owner talk that should not enter the tool/approval agent loop."""
     text = latest_user_utterance(prompt)
+    from ..reverse_engineering.skill import requested
+    if requested(text):
+        return False
     if not text or len(text) > 800:
         return False
     lowered = text.lower()
     if any(marker in lowered for marker in _CONVERSATION_BLOCKERS):
         return False
+    from .instruction_gate import is_reply_only_request
+
+    if is_reply_only_request(text):
+        return True
     action_hits = sum(1 for _, keywords in TASK_CATEGORIES for keyword in keywords if keyword in lowered)
     if action_hits > 0:
         return False
@@ -372,13 +379,13 @@ def simple_app_control(prompt: str) -> tuple[str, str] | None:
 _SIMPLE_WRITE = re.compile(
     r"(?i)^\s{0,16}(?:(?:please|can you|could you|jarvis|anzu)[,\s]{1,16}){0,4}"
     r"(?:write|save|put)\s{1,8}[\"'](.{1,400}?)[\"']\s{1,8}(?:to|into|in)\s{1,8}"
-    r"(.{1,400}?\.(?:txt|md))"
+    r"(.{1,400}?\.(?:txt|md|py))"
     r"(?:\s{1,8}(?:for me|please|now)){0,3}\s{0,8}[.!?]?\s{0,8}$"
 )
 _SIMPLE_READ = re.compile(
     r"(?i)^\s{0,16}(?:(?:please|can you|could you|jarvis|anzu)[,\s]{1,16}){0,4}"
     r"(?:read|show(?:\s{1,8}me)?)\s{1,8}(?:the\s{1,8})?(?:file\s{1,8})?"
-    r"(.{1,400}?\.(?:txt|md))"
+    r"(.{1,400}?\.(?:txt|md|py))"
     r"(?:\s{1,8}(?:to me|aloud|please|now)){0,3}\s{0,8}[.!?]?\s{0,8}$"
 )
 _UNSAFE_FILE_PATH = re.compile(r"(?i)(?:\.\.|system32|windows[/\\]system)")
@@ -408,6 +415,9 @@ def simple_file_control(prompt: str) -> tuple[str, str, str] | None:
 
 
 def classify_task(prompt: str) -> str:
+    from ..reverse_engineering.skill import requested
+    if requested(latest_user_utterance(prompt)):
+        return "reverse engineering"
     if _CODING_SESSION.search(intent_text(prompt)):
         return "software engineering"
     if lta_protected_folder_path(prompt):
@@ -418,7 +428,7 @@ def classify_task(prompt: str) -> str:
     if simple_file_control(prompt):
         return "filesystem"
     if is_plain_conversation(prompt):
-        return CONVERSATION_CLASS
+        return "mixed" if requests_agent_tools(prompt) else CONVERSATION_CLASS
     text = intent_text(prompt).lower()
     scored: list[tuple[int, str]] = []
     for name, keywords in TASK_CATEGORIES:
@@ -439,11 +449,25 @@ _TOOL_REQUEST = re.compile(
     r"(?i)\b("
     r"run\s+(?:the\s+)?(?:(?:[\w.-]+\s+){0,4})?tool\b|"
     r"run\s+(?:the\s+)?(?:command|harness)\b|"
-    r"use\s+(?:the\s+)?[\w.-]+\s+tool\b|"
+    r"use\s+(?!(?:the\s+)?right\s+tool\b)(?:the\s+)?[\w.-]+\s+tool\b|"
     r"execute\s+(?:the\s+)?(?:(?:[\w.-]+\s+){0,2})?(?:tool|command)\b|"
     r"call\s+(?:the\s+)?[\w.-]+\s+tool\b|"
     r"invoke\s+(?:the\s+)?[\w.-]+\s+tool\b"
     r")",
+)
+
+# Asking the agent to use a named tool, MCP or the Obsidian vault counts only as an instruction: at the
+# start of a sentence, optionally after "please" / "Jarvis,". Questions ("Can you use a hammer as a tool?",
+# "Would you use MCP ...?") stay conversation. A tool named by its identifier (get_current_time,
+# vault_memory) is an explicit request wherever it appears.
+_NAMED_TOOL_INSTRUCTION = re.compile(
+    r"(?i)(?:^|[.!?;\n]\s*)(?:(?:hey\s+)?jarvis[,:]?\s+)?(?:please\s+)?"
+    r"(?:"
+    r"(?:use|call|invoke)\s+(?!(?:the\s+)?right\s+tool\b)(?:the\s+)?(?:[\w.-]+\s+){1,5}tool\b|"
+    r"use\s+(?:the\s+)?(?:docker\s+)?mcp\b|"
+    r"(?:search|read|look\s+up)\s+(?:(?:my|the|bound)\s+){1,3}obsidian(?:\s+vault)?\b"
+    r")"
+    r"|\b(?:use|call|invoke)\s+(?:the\s+)?(?:[\w.-]+\s+){0,4}[a-z0-9]+_[\w.-]+\s+tool\b",
 )
 
 
@@ -451,7 +475,8 @@ def requests_agent_tools(prompt: str) -> bool:
     text = (prompt or "").strip()
     if not text:
         return False
-    return bool(_TOOL_REQUEST.search(text))
+    from ..reverse_engineering.skill import requested
+    return requested(text) or bool(_TOOL_REQUEST.search(text) or _NAMED_TOOL_INSTRUCTION.search(text))
 
 
 def split_long_owner_prompt(prompt: str, *, max_chars: int = 2200) -> list[str]:
@@ -487,6 +512,10 @@ def route_request(prompt: str) -> RequestRoute:
     if is_weather_query(prompt):
         return RequestRoute(DIRECT_LOOKUP, CONVERSATION_CLASS)
     if is_plain_conversation(prompt):
+        return RequestRoute(DIRECT_REPLY, CONVERSATION_CLASS)
+    from .instruction_gate import owner_forbids_file_writes
+
+    if owner_forbids_file_writes(prompt):
         return RequestRoute(DIRECT_REPLY, CONVERSATION_CLASS)
     return RequestRoute(MANAGED_TASK, classify_task(prompt))
 
@@ -707,6 +736,8 @@ class WorkingState:
     cyber_execution: dict[str, Any] = field(default_factory=dict)
     purple_phase: str = ""
     purple_locked: bool = False
+    # Set when an owner "remember" request was actually written.
+    memory_stored: bool = False
 
     def note_tool(self, name: str, observation: str, success: bool) -> None:
         snippet = f"{name}: {observation[:400]}"

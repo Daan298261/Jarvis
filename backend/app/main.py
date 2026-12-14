@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import sys
 import uuid
 from pathlib import Path
 
@@ -13,11 +14,14 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__
+from .api import investigations
 
 from .agent.queue_watcher import QUEUE_WATCHER, enqueue_prompt_file
-from .api import advisor, agent_policy, agent_portability, agent_rooms, amazon_ads, approvals, auth, automation_breaker, autonomy, capability_lab, coding, companion, computer_use, context_repo, custom_presence, cyber_ato, decision, delegation, diagnostics, guest_portals, help as help_api, hexstrike, ingest, installer, integrations, license, lmstudio, lta, mcp, media, memory, mobile, model, modules, named_personas, owner_chat, packs, perception, perception_commentary, perception_identity, permissions, projects, queue, recovery, reversibility, runtime_profiles, security_agents, self_dev, session_personality, settings, setup, skill_forge, supermemory, swarm, system, tasks, tools, trajectories, vault, voice, voice_profiles, worker_environments, workflows, rea
+from .api import advisor, agent_policy, agent_portability, agent_rooms, amazon_ads, approvals, auth, automation_breaker, autonomy, blackgrid, capability_lab, coding, companion, computer_use, context_repo, custom_presence, cyber_ato, decision, delegation, diagnostics, guest_portals, help as help_api, hexstrike, ingest, installer, integrations, license, lmstudio, lta, mcp, media, memory, mobile, model, modules, named_personas, owner_chat, packs, perception, perception_commentary, perception_identity, permissions, projects, queue, recovery, reversibility, runtime_profiles, security_agents, self_dev, session_personality, settings, setup, skill_forge, supermemory, swarm, system, tasks, tools, trajectories, vault, voice, voice_profiles, worker_environments, workflows, rea
+from .api import model_unload_all
 from .auth import authenticate_request, authenticate_websocket
 from .guests.service import authenticate_guest_request, extract_guest_token_from_request
+from . import startup_health
 from .config import default_allowed_directories, load_settings, logs_dir, repo_root, save_settings
 from .db import init_db
 from .events import BUS
@@ -62,12 +66,14 @@ app.add_middleware(
 )
 
 app.include_router(auth.router)
+app.include_router(investigations.router)
 app.include_router(tasks.router)
 app.include_router(delegation.router)
 app.include_router(advisor.router)
 app.include_router(queue.router)
 app.include_router(system.router)
 app.include_router(model.router)
+app.include_router(model_unload_all.router)
 app.include_router(tools.router)
 app.include_router(settings.router)
 app.include_router(mcp.router)
@@ -98,6 +104,7 @@ app.include_router(computer_use.router)
 app.include_router(lmstudio.router)
 app.include_router(packs.router)
 app.include_router(modules.router)
+app.include_router(blackgrid.router)
 app.include_router(trajectories.router)
 app.include_router(skill_forge.router)
 app.include_router(agent_rooms.router)
@@ -129,6 +136,13 @@ app.include_router(perception_commentary.router)
 app.include_router(perception_identity.router)
 app.include_router(companion_calls_router)
 mobile_runtime = MobileRuntime()
+_startup_tasks: set[asyncio.Task] = set()
+
+
+def _start_optional_step(name, fn) -> None:
+    task = asyncio.create_task(startup_health.run_step(name, fn), name=f"startup-{name}")
+    _startup_tasks.add(task)
+    task.add_done_callback(_startup_tasks.discard)
 
 frontend_dist = repo_root() / "frontend" / "dist"
 
@@ -190,7 +204,12 @@ async def auth_middleware(request: Request, call_next):
 @app.on_event("startup")
 async def startup() -> None:
     app.state.startup_id = str(uuid.uuid4())
-    await init_db()
+    startup_health.reset()
+    await startup_health.run_step("database", init_db, critical=True)
+    from .agent.development_scheduler import DEVELOPMENT
+
+    # RFC-0211: the scheduler needs the database; a failure degrades startup instead of aborting it.
+    await startup_health.run_step("development_scheduler", DEVELOPMENT.start)
     try:
         from .recovery.hooks import startup_recovery
 
@@ -203,9 +222,14 @@ async def startup() -> None:
         await reconcile_execution_on_startup()
     except Exception:
         logging.debug("Execution lease reconcile skipped", exc_info=True)
-    node = await register_localhost_node()
-    await bind_workers_to_node(node.id)
-    await register_localhost_capabilities(node.id)
+    async def _register_node():
+        node = await register_localhost_node()
+        await bind_workers_to_node(node.id)
+        await register_localhost_capabilities(node.id)
+        await _auto_start_supermemory_and_refresh_node(node.id)
+        return node
+
+    _start_optional_step("localhost_node", _register_node)
     try:
         from .decision.laya import runtime as laya_runtime
 
@@ -229,7 +253,7 @@ async def startup() -> None:
         persist_dirs = True
     if persist_dirs:
         save_settings(current)
-    REGISTRY.apply_settings(current)
+    await startup_health.run_step("tool_registry", lambda: REGISTRY.apply_settings(current))
     try:
         from .auth import ensure_owner_private_key
 
@@ -257,7 +281,20 @@ async def startup() -> None:
         logging.exception("License sidecar pending apply failed")
     install_rolling_log(loop=asyncio.get_running_loop())
     record_event("startup", message="Jarvis backend started", startup_id=app.state.startup_id)
-    Path(repo_root() / "data" / "hardware.json").write_text(json.dumps(hardware_dict(), indent=2), encoding="utf-8")
+    try:
+        from .config import apply_playwright_browsers_path
+        from .inference.lmstudio_catalog import apply_huggingface_home
+
+        apply_huggingface_home()
+        apply_playwright_browsers_path()
+    except Exception:
+        logging.debug("Extra-drive cache dest apply on startup skipped", exc_info=True)
+    _start_optional_step(
+        "hardware_snapshot",
+        lambda: asyncio.to_thread(
+            lambda: Path(repo_root() / "data" / "hardware.json").write_text(json.dumps(hardware_dict(), indent=2), encoding="utf-8")
+        ),
+    )
     try:
         from .licensing.clock_log import record_clock_sample
 
@@ -265,10 +302,7 @@ async def startup() -> None:
     except Exception:
         logging.debug("UTC clock log sample skipped", exc_info=True)
     if current.mcp_servers:
-        try:
-            await MCP.refresh(current.mcp_servers)
-        except Exception:
-            logging.exception("MCP refresh failed")
+        _start_optional_step("mcp", lambda: MCP.refresh(current.mcp_servers))
     if current.rea.enabled:
         try:
             from .security.rea_mcp import register_rea_mcp
@@ -304,11 +338,12 @@ async def startup() -> None:
     except Exception:
         logging.debug("Vault bind on startup skipped", exc_info=True)
     try:
-        asyncio.create_task(_auto_start_supermemory_and_refresh_node(node.id))
         asyncio.create_task(_auto_start_crucix())
+        asyncio.create_task(_auto_start_blackgrid())
     except Exception:
         logging.debug("Supermemory auto-start scheduling skipped", exc_info=True)
-    if current.inference.auto_load and not os.environ.get("JARVIS_SKIP_MODEL"):
+    from .engine_mode import model_enabled
+    if model_enabled(current) and current.inference.auto_load and not os.environ.get("JARVIS_SKIP_MODEL"):
         asyncio.create_task(_autoload_model(current))
 
     launch_prompt = os.environ.get("JARVIS_LAUNCH_PROMPT")
@@ -324,6 +359,10 @@ async def startup() -> None:
             logging.exception("Failed to read JARVIS_LAUNCH_PROMPT_FILE %s", launch_prompt_file)
 
     QUEUE_WATCHER.start()
+    if not os.environ.get("JARVIS_SKIP_MODEL"):
+        from .inference.running_models import RUNNING_MODELS
+
+        RUNNING_MODELS.start()
     mobile_runtime.start()
     try:
         from .inference.status_monitor import STATUS_MONITOR
@@ -331,21 +370,37 @@ async def startup() -> None:
         STATUS_MONITOR.start()
     except Exception:
         logging.debug("Model status monitor start skipped", exc_info=True)
-    await QUEUE_WATCHER.process_pending()
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        from .inference.idle_unload import IDLE_UNLOAD
+
+        IDLE_UNLOAD.start()
+    # Never await queue ingest on the startup path — create_task / routing can
+    # stall (model/network) and leave Uvicorn stuck at "Waiting for application
+    # startup" with nothing listening on :4780.
+    asyncio.create_task(QUEUE_WATCHER.process_pending())
     try:
         from .tts.warm_start import schedule_tts_warm_start
 
         schedule_tts_warm_start()
     except Exception:
         logging.debug("TTS warm-start scheduling skipped", exc_info=True)
+    if model_enabled(current) and not os.environ.get("PYTEST_CURRENT_TEST"):
+        try:
+            from .inference.front_runtime import FRONT_RUNTIME
+
+            asyncio.create_task(FRONT_RUNTIME.ensure_started(current))
+        except Exception:
+            logging.debug("Front runtime start skipped", exc_info=True)
     if not os.environ.get("PYTEST_CURRENT_TEST"):
         try:
             from .persona.named_persona import reapply_stored_main_persona
-
-            reapply_stored_main_persona()
             from .presence.custom_ui import reapply_stored_custom_presence
 
-            reapply_stored_custom_presence()
+            def _restore_presence():
+                reapply_stored_main_persona()
+                reapply_stored_custom_presence()
+
+            _start_optional_step("presence", lambda: asyncio.to_thread(_restore_presence))
         except Exception:
             logging.debug("Named persona reapply skipped", exc_info=True)
     asyncio.create_task(_maybe_launch_greeting(app.state.startup_id))
@@ -394,13 +449,50 @@ async def _auto_start_crucix() -> None:
         logging.exception("Crucix auto-start failed")
 
 
+async def _auto_start_blackgrid() -> None:
+    try:
+        from .studio.blackgrid_runtime import auto_start as auto_start_blackgrid
+        await auto_start_blackgrid()
+    except Exception:
+        logging.exception("BlackGrid auto-start failed")
+
+
 @app.on_event("shutdown")
 async def shutdown() -> None:
+    tasks = list(_startup_tasks)
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    try:
+        from .agent.development_scheduler import DEVELOPMENT
+
+        await DEVELOPMENT.close()
+    except Exception:
+        logging.exception("RFC-0211 development scheduler shutdown failed")
+    try:
+        from .inference.front_runtime import FRONT_RUNTIME
+
+        from .api.settings import stop_front_reconfigure
+        await stop_front_reconfigure()
+        await FRONT_RUNTIME.stop()
+    except Exception:
+        logging.debug("Front runtime shutdown skipped", exc_info=True)
+    from .reverse_engineering.runtime import SERVICE as INVESTIGATIONS
+
+    await INVESTIGATIONS.shutdown()
     QUEUE_WATCHER.stop()
+    from .inference.running_models import RUNNING_MODELS
+
+    RUNNING_MODELS.stop()
+    from .inference.idle_unload import IDLE_UNLOAD
+
+    IDLE_UNLOAD.stop()
     try:
         from .inference.status_monitor import STATUS_MONITOR
 
         STATUS_MONITOR.stop()
+        from .inference.model_details_cache import MODEL_DETAILS
+        MODEL_DETAILS.stop()
     except Exception:
         logging.debug("Model status monitor stop skipped", exc_info=True)
     try:
@@ -437,12 +529,44 @@ async def shutdown() -> None:
         await dispose_database_engine()
     except Exception:
         logging.debug("Database engine dispose skipped", exc_info=True)
+    try:
+        from .studio.blackgrid_runtime import stop as shutdown_blackgrid
+        await shutdown_blackgrid()
+    except Exception:
+        logging.debug("BlackGrid shutdown skipped", exc_info=True)
 
 
 async def _autoload_model(current) -> None:
+    from .engine_mode import model_enabled
+    if not model_enabled(current):
+        return
+    # Discovery offers are independent of the saved boot choice. New servers
+    # must neither take it over nor leave autoload waiting for a modal choice.
     try:
-        await MANAGER.load(current, preferred_startup_profile(current.inference.profile))
-    except Exception:
+        if current.inference.backend in {"lmstudio", "lm-studio", "lm_studio"}:
+            from .inference.lmstudio_server import ensure_local_lmstudio, is_loopback_host
+
+            if is_loopback_host(current.inference.host):
+                boot = await ensure_local_lmstudio(
+                    host=current.inference.host, port=current.inference.port,
+                    model=current.inference.remote_model,
+                    context_size=current.inference.context_size,
+                )
+                if not boot.get("ok"):
+                    raise RuntimeError(boot.get("detail") or "The selected LM Studio model did not load")
+        if current.inference.backend == "ollama":
+            from .inference.ollama_runtime import ensure_local_ollama, is_loopback_host
+
+            if is_loopback_host(current.inference.host):
+                boot = await ensure_local_ollama(
+                    host=current.inference.host, port=current.inference.port,
+                    model=current.inference.remote_model, pull_if_missing=False,
+                )
+                if not boot.get("ok"):
+                    raise RuntimeError(boot.get("detail") or "The selected Ollama model did not load")
+        await MANAGER.load(current, context_size=current.inference.context_size)
+    except Exception as exc:
+        MANAGER.state.last_error = str(exc)[:500]
         fallback = local_lmstudio_fallback_settings(current)
         if fallback is None:
             logging.exception("Model auto-load failed; it can be loaded from the Model page")
@@ -453,26 +577,29 @@ async def _autoload_model(current) -> None:
         except Exception:
             logging.exception("LM Studio was unavailable and local fallback failed")
             return
-        fallback.inference.profile = profile
-        save_settings(fallback)
         logging.warning(
-            "LM Studio was unavailable at startup; switched to Jarvis-managed local profile %s",
+            "LM Studio was unavailable at startup; temporarily using local profile %s; saved selection retained",
             profile,
         )
 
 
 @app.get("/api/health")
 async def health():
-    from .runtime.elevation import snapshot as elevation_snapshot
-    from .workers.computer import NativeWindowsBackend, UFOBackend
+    """Liveness only — must never block the event loop.
+
+    Elevation / computer-use probes are expensive (schtasks, path walks) and used
+    to run inline here. Cold-start and companion clients poll this endpoint often;
+    any sync stall starves task APIs. Heavy detail lives on /api/system/status.
+    """
+    from .runtime.elevation import is_elevated
 
     return {
-        "ok": True,
-        **elevation_snapshot(),
-        "computer_use": {
-            "windows_ui": NativeWindowsBackend().probe(),
-            "ufo": UFOBackend().probe(),
-        },
+        "ok": startup_health.ready(),
+        "elevated": is_elevated(),
+        "pid": os.getpid(),
+        "executable": sys.executable,
+        "platform": os.name,
+        "startup": startup_health.report(),
     }
 
 

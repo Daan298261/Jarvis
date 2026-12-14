@@ -1,21 +1,66 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import logging
 from typing import Literal
 
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
-from ..config import CommentAddressStyle, CommentFrequency, CommentSarcasm, PersonalObservations, load_settings, save_settings
+from ..config import (
+    CommentAddressStyle,
+    CommentFrequency,
+    CommentSarcasm,
+    PersonalObservations,
+    live_allowed_directories,
+    load_settings,
+    save_settings,
+)
 from ..inference.backends import suggested_port
 from ..tools.registry import REGISTRY
 
+_IDLE_TICKS: set[asyncio.Task] = set()
 router = APIRouter(prefix="/api/settings", tags=["settings"])
+_front_reconfigure_task: asyncio.Task | None = None
+_front_revision = 0
+
+
+async def stop_front_reconfigure() -> None:
+    global _front_reconfigure_task
+    if _front_reconfigure_task and not _front_reconfigure_task.done():
+        _front_reconfigure_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await _front_reconfigure_task
+    _front_reconfigure_task = None
+
+
+def _schedule_front_reconfigure() -> None:
+    global _front_reconfigure_task, _front_revision
+    _front_revision += 1
+    if _front_reconfigure_task and not _front_reconfigure_task.done():
+        return
+
+    async def apply_latest():
+        from ..inference.front_runtime import FRONT_RUNTIME
+        while True:
+            revision = _front_revision
+            try:
+                await FRONT_RUNTIME.ensure_started(load_settings())
+            except Exception:
+                logging.getLogger(__name__).exception("Front reconfiguration failed")
+            if revision == _front_revision:
+                return
+
+    _front_reconfigure_task = asyncio.create_task(apply_latest())
 
 
 class SettingsUpdate(BaseModel):
+    engine_mode: Literal["hybrid", "model_only", "reflex_only"] | None = None
     autonomy: str | None = None
     allowed_directories: list[str] | None = None
     default_timeout_seconds: int | None = None
+    working_set_deadline_ms: int | None = Field(default=None, ge=50, le=8000)
     retry_limit: int | None = None
     logging_level: str | None = None
     lan_access: bool | None = None
@@ -26,10 +71,13 @@ class SettingsUpdate(BaseModel):
     backup_enabled: bool | None = None
     profile: str | None = None
     execution_mode: str | None = None
+    large_task_reviews: bool | None = None
     inference_backend: str | None = None
     inference_host: str | None = None
     inference_port: int | None = None
     inference_vision: bool | None = None
+    inference_keep_warm: bool | None = None
+    inference_idle_unload_seconds: int | None = Field(default=None, ge=30, le=86400)
     inference_remote_model: str | None = None
     inference_api_key: str | None = None
     vision_mode: str | None = None
@@ -41,6 +89,7 @@ class SettingsUpdate(BaseModel):
     self_dev_experimental_port: int | None = None
     presentation_shell: Literal["classic", "hud"] | None = None
     presentation_requested_presence: Literal["none", "neural", "humanoid", "particle_bust", "galaxy"] | None = None
+    presentation_orb_visual: Literal["apex", "shipnotes_voice", "shipnotes_signal"] | None = None
     presentation_performance_preset: Literal["auto", "efficient", "balanced", "cinematic"] | None = None
     presentation_attention_mode: Literal["off", "pointer", "camera"] | None = None
     presentation_reduced_motion: Literal["system", "reduce", "full"] | None = None
@@ -115,6 +164,13 @@ class SettingsUpdate(BaseModel):
     front_responder_timeout_ms: int | None = Field(default=None, ge=250, le=12000)
     front_responder_context_turns: int | None = Field(default=None, ge=0, le=8)
     front_responder_speak_immediately: bool | None = None
+    front_responder_profile: str | None = Field(default=None, max_length=80)
+    front_responder_device: Literal["auto", "cpu", "gpu"] | None = None
+    front_responder_placement: Literal["local", "remote"] | None = None
+    front_responder_placement_policy: str | None = Field(default=None, max_length=32)
+    front_responder_remote_base_url: str | None = Field(default=None, max_length=300)
+    front_responder_remote_api_key: str | None = Field(default=None, max_length=512)
+    front_responder_prompt_cache: bool | None = None
     decision_tier: Literal["local", "jev_optional", "jev_plus"] | None = None
 
 
@@ -131,18 +187,34 @@ async def get_settings():
         voice = dict(voice)
         voice["voicestudio_api_key"] = "[configured]"
         payload["voice"] = voice
+    payload["allowed_directories"] = live_allowed_directories(payload.get("allowed_directories"))
+    front = payload.get("front_responder")
+    if isinstance(front, dict) and front.get("remote_api_key"):
+        front = dict(front)
+        front["remote_api_key"] = "[configured]"
+        payload["front_responder"] = front
     return payload
 
 
 @router.put("")
 async def update_settings(body: SettingsUpdate):
+    # Only runtime-affecting front choices need a background restart. Worker
+    # selection and unrelated UI saves must never restart the conversational seat.
+    front_runtime_keys = ("enabled", "profile", "model", "device", "placement", "placement_policy",
+                          "remote_base_url", "remote_api_key", "prompt_cache")
     settings = load_settings()
+    previous_front = tuple(getattr(settings.front_responder, k) for k in front_runtime_keys)
+    previous_policy = (settings.inference.keep_warm, settings.inference.idle_unload_seconds)
+    if body.engine_mode is not None:
+        settings.engine_mode = body.engine_mode
     if body.autonomy is not None:
         settings.autonomy = body.autonomy
     if body.allowed_directories is not None:
         settings.allowed_directories = body.allowed_directories
     if body.default_timeout_seconds is not None:
         settings.default_timeout_seconds = body.default_timeout_seconds
+    if body.working_set_deadline_ms is not None:
+        settings.working_set_deadline_ms = body.working_set_deadline_ms
     if body.retry_limit is not None:
         settings.retry_limit = body.retry_limit
     if body.logging_level is not None:
@@ -172,6 +244,8 @@ async def update_settings(body: SettingsUpdate):
         settings.inference.profile = body.profile
     if body.execution_mode is not None:
         settings.execution_mode = body.execution_mode
+    if body.large_task_reviews is not None:
+        settings.large_task_reviews = body.large_task_reviews
     if body.inference_backend is not None:
         settings.inference.backend = body.inference_backend
         if body.inference_port is None:
@@ -182,6 +256,10 @@ async def update_settings(body: SettingsUpdate):
         settings.inference.port = body.inference_port
     if body.inference_vision is not None:
         settings.inference.vision = body.inference_vision
+    if body.inference_keep_warm is not None:
+        settings.inference.keep_warm = body.inference_keep_warm
+    if body.inference_idle_unload_seconds is not None:
+        settings.inference.idle_unload_seconds = body.inference_idle_unload_seconds
     if body.inference_remote_model is not None:
         settings.inference.remote_model = body.inference_remote_model
     if body.inference_api_key is not None:
@@ -206,6 +284,7 @@ async def update_settings(body: SettingsUpdate):
     presentation_updates = {
         "shell": body.presentation_shell,
         "requested_presence": body.presentation_requested_presence,
+        "orb_visual": body.presentation_orb_visual,
         "performance_preset": body.presentation_performance_preset,
         "attention_mode": body.presentation_attention_mode,
         "reduced_motion": body.presentation_reduced_motion,
@@ -335,6 +414,13 @@ async def update_settings(body: SettingsUpdate):
         "timeout_ms": body.front_responder_timeout_ms,
         "context_turns": body.front_responder_context_turns,
         "speak_immediately": body.front_responder_speak_immediately,
+        "profile": body.front_responder_profile,
+        "device": body.front_responder_device,
+        "placement": body.front_responder_placement,
+        "placement_policy": body.front_responder_placement_policy,
+        "remote_base_url": body.front_responder_remote_base_url,
+        "remote_api_key": body.front_responder_remote_api_key,
+        "prompt_cache": body.front_responder_prompt_cache,
     }
     for key, value in front_updates.items():
         if value is not None:
@@ -348,4 +434,22 @@ async def update_settings(body: SettingsUpdate):
 
     save_settings(settings)
     REGISTRY.apply_settings(settings)
+    if body.engine_mode is not None:
+        from ..decision.cache import clear
+        clear()
+    if previous_front != tuple(getattr(settings.front_responder, k) for k in front_runtime_keys):
+        _schedule_front_reconfigure()
+    if not settings.inference.keep_warm and previous_policy != (settings.inference.keep_warm, settings.inference.idle_unload_seconds):
+        # Keep warm switched off (or a shorter window): models already idle past it unload now.
+        from ..inference.idle_unload import IDLE_UNLOAD
+
+        _IDLE_TICKS.add(task := asyncio.create_task(IDLE_UNLOAD.tick(), name="anzu-idle-unload-now"))
+        task.add_done_callback(_IDLE_TICKS.discard)
+    if settings.inference.keep_warm and not previous_policy[0]:
+        # Keep warm switched ON: models ANZU loaded under the 300 s policy are re-pinned now (Ollama -1, LM Studio
+        # reload without TTL), not at their next request.
+        from ..inference.keep_warm_release import repin_loaded_models
+
+        _IDLE_TICKS.add(task := asyncio.create_task(repin_loaded_models(settings), name="anzu-keep-warm-repin"))
+        task.add_done_callback(_IDLE_TICKS.discard)
     return settings.model_dump()

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
@@ -14,23 +16,95 @@ from ..agent.agent_benchmark import (
     record_case_result,
     empty_metrics,
 )
-from ..config import data_dir, load_settings, save_settings
+from ..config import load_settings, save_settings
+from ..inference.live_agent_suite import agent_suite_root, live_suite_status, start_live_suite
 from ..inference.benchmarks import list_benchmarks, record_benchmark_sample, task_outcome_stats
 from ..inference.backends import probe_remote_server
 from ..inference.hardware_gate import hardware_purchase_gate
 from ..inference.harness import load_last_report, run_harness
+from ..inference.idle_unload import IDLE_UNLOAD
 from ..inference.manager import MANAGER
+from ..inference.running_models import RUNNING_MODELS, Action, audit_control
+from ..inference.model_launch import ModelStart, vram_snapshot
 from ..inference.tool_capability import capability_status, probe_tool_capability
-from ..inference.live_agent_suite import live_suite_status, start_live_suite
-from ..inference.profiles import available_profiles, declared_profiles, resolve_profile
+from ..inference.profiles import declared_profiles, resolve_profile
 from ..runtime_install import component_status_payload, start_component_install
 from ..persona.owner_chat import rebind_owner_conversations_after_hotswap
 
 router = APIRouter(prefix="/api/model", tags=["model"])
 
 
+@router.get("/node-inventory")
+async def node_ai_inventory(refresh: bool = False):
+    from ..inference.node_inventory import NODE_INVENTORY
+    return await NODE_INVENTORY.scan(force=refresh)
+
+
 class LoadBody(BaseModel):
     profile: str | None = None
+
+
+class RunningModelChoice(BaseModel):
+    action: Action
+    confirm: bool = False
+
+
+@router.get("/running")
+async def running_models():
+    return RUNNING_MODELS.snapshot()
+
+
+@router.post("/running/scan")
+async def scan_running_models():
+    return await RUNNING_MODELS.scan(force=True)
+
+
+@router.get("/running/profiles")
+async def running_model_profiles():
+    return await RUNNING_MODELS.profiles()
+
+
+@router.get("/running/vram")
+async def running_model_vram():
+    return await asyncio.to_thread(vram_snapshot)
+
+
+@router.post("/running/start/preview")
+async def preview_running_model_start(body: ModelStart):
+    try:
+        return await RUNNING_MODELS.start_model(body, preview=True)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.post("/running/start")
+async def start_running_model(body: ModelStart):
+    if not body.confirm:
+        raise HTTPException(400, "Explicit confirmation is required to start a model")
+    try:
+        return await RUNNING_MODELS.start_model(body)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(503, f"Model start failed: {exc}") from exc
+
+
+@router.post("/running/{identifier}/choice")
+async def choose_running_model(identifier: str, body: RunningModelChoice):
+    audit_control(body.action, detail={"identifier": identifier, "confirm": body.confirm})
+    if body.action in {"stop", "replace"} and not body.confirm:
+        audit_control(body.action, ok=False, detail={"error": "confirmation required"})
+        raise HTTPException(400, "Confirm stopping this model; other clients may be using it")
+    try:
+        result = await RUNNING_MODELS.decide(identifier, body.action)
+        audit_control(body.action, ok=True, detail={"identifier": identifier})
+        return result
+    except ValueError as exc:
+        audit_control(body.action, ok=False, detail={"error": str(exc)[:300]})
+        raise HTTPException(409, str(exc)) from exc
+    except Exception as exc:
+        audit_control(body.action, ok=False, detail={"error": str(exc)[:300]})
+        raise HTTPException(503, f"The model choice failed: {exc}") from exc
 
 
 class HarnessBody(BaseModel):
@@ -59,21 +133,12 @@ class LiveAgentSuiteBody(BaseModel):
 async def model_status():
     settings = load_settings()
     snapshot = await MANAGER.snapshot(settings)
-    snapshot["profiles"] = [
-        {
-            "name": p.name,
-            "label": p.label,
-            "quant": p.quant,
-            "thinking": p.thinking,
-            "context_size": p.context_size,
-            "description": p.description,
-            "escalation_only": p.name == "expert",
-        }
-        for p in available_profiles()
-    ]
-    snapshot["outcomes"] = await task_outcome_stats()
-    snapshot["benchmarks"] = await list_benchmarks(limit=12)
-    snapshot["harness"] = load_last_report()
+    from ..inference.model_details_cache import MODEL_DETAILS
+    snapshot.update(MODEL_DETAILS.read())
+    snapshot.setdefault("profiles", [])
+    snapshot.setdefault("outcomes", {})
+    snapshot.setdefault("benchmarks", [])
+    snapshot.setdefault("harness", None)
     snapshot["tool_capability"] = capability_status(MANAGER.provider)
     return snapshot
 
@@ -186,7 +251,7 @@ async def run_agent_suite_case(body: AgentSuiteRunBody | None = None):
         case = get_case(body.case_id or "json-update")
     except KeyError:
         raise HTTPException(404, "Unknown agent-suite case")
-    workspace = data_dir() / "agent-suite" / case.id
+    workspace = agent_suite_root() / case.id
     ctx = prepare_case(case, workspace)
     prompt = format_prompt(case, ctx)
     if body.simulate_success:
@@ -221,16 +286,31 @@ async def run_model_harness():
 @router.post("/load")
 async def load_model(body: LoadBody | None = None):
     settings = load_settings()
+    from ..engine_mode import model_enabled
+    if not model_enabled(settings):
+        raise HTTPException(status_code=409, detail="JEV/Laya only is active. Enable a model mode before loading.")
+    IDLE_UNLOAD.explicit_load()  # an explicit Load lifts the Unload hold
     profile = (body.profile if body else None) or settings.inference.profile
     previous_context = int(MANAGER.state.context_size or settings.inference.context_size or 0)
     target = resolve_profile(profile)
     target_context = int(target.context_size or settings.inference.context_size or 0)
     try:
+        if settings.inference.backend == "ollama":
+            from ..inference.ollama_runtime import ensure_local_ollama, is_loopback_host
+
+            if is_loopback_host(settings.inference.host):
+                boot = await ensure_local_ollama(
+                    host=settings.inference.host, port=settings.inference.port,
+                    model=settings.inference.remote_model, pull_if_missing=False,
+                )
+                if not boot.get("ok"):
+                    raise RuntimeError(boot.get("detail") or "The selected Ollama model did not load")
         await MANAGER.load(settings, profile)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)[:500])
     if body and body.profile:
         settings.inference.profile = body.profile
+        settings.inference.gguf_path = ""
         save_settings(settings)
     rebind_owner_conversations_after_hotswap(
         int(MANAGER.state.context_size or target_context),
@@ -248,3 +328,25 @@ async def unload_model():
     from ..inference.status_monitor import STATUS_MONITOR
 
     return await STATUS_MONITOR.get_snapshot(settings, force_refresh=True)
+
+
+class DiscoverLocalBody(BaseModel):
+    deep: bool = False
+    import_new: bool = False
+    paths: list[str] | None = None
+
+
+@router.get("/discover-local")
+async def discover_local_models(deep: bool = False):
+    from ..inference.model_discovery import scan_local_ggufs
+    return await asyncio.to_thread(scan_local_ggufs, deep=deep)
+
+
+@router.post("/discover-local")
+async def discover_local_models_action(body: DiscoverLocalBody):
+    from ..inference.model_discovery import register_all_from_scan, register_discovered_paths, scan_local_ggufs
+    if body.paths:
+        return await asyncio.to_thread(register_discovered_paths, body.paths)
+    if body.import_new:
+        return await asyncio.to_thread(register_all_from_scan, deep=body.deep)
+    return await asyncio.to_thread(scan_local_ggufs, deep=body.deep)

@@ -4,11 +4,9 @@
 
 ### A personal AI that turns intent into finished work.
 
-**Local intelligence. Capable agents. A desktop experience with presence.**
+**A self-hosted AI assistant and agent platform built for local-first work, extensible tools, and a future multi-device swarm.**
 
-A self-hosted assistant for research, coding, writing, automation, and everyday work — built around your hardware and your control.
-
-[Getting started](#getting-started) · [Features](#what-anzu-does) · [Architecture](#how-it-works) · [Documentation](#documentation) · [Contributing](#development--contributing)
+[Getting started](#getting-started) · [Features](#what-jarvis-does) · [Architecture](#how-it-works) · [Documentation](#documentation) · [Contributing](#development--contributing)
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2011-0078D4?style=flat-square) ![Deployment](https://img.shields.io/badge/deployment-self--hosted-202C3A?style=flat-square) ![Inference](https://img.shields.io/badge/inference-local--first-16A34A?style=flat-square) ![Status](https://img.shields.io/badge/status-active%20development-F59E0B?style=flat-square)
 
@@ -16,37 +14,116 @@ A self-hosted assistant for research, coding, writing, automation, and everyday 
 
 ---
 
-## Meet ANZU
+## ANZU Superassistant
 
-ANZU brings local language models, tool execution, task management, and an approachable control interface together in one self-hosted system. Run inference on your own machine, connect an OpenAI-compatible inference server when needed, and build workflows around the tools you actually use.
+**ANZU Superassistant** is the end-user product being built by the **Jarvis** engineering project: a polished, local-first, multi-device autonomous AI system designed to feel like one coherent personal superassistant rather than a collection of models, agents and developer tools.
 
-**ANZU Superassistant is the product name; Jarvis remains the repository and technical identifier in existing scripts, paths, and installer names.**
+> **Tell ANZU what you want. ANZU figures out how to accomplish it.**
+
+ANZU is intended to understand the desired result, inspect its environment, plan and execute the work, recover when an approach fails, and independently verify the result before reporting completion. A command running successfully is not enough; the requested outcome must actually be achieved.
+
+### Product north star
+
+The project is judged by the intended user experience, not by literal compliance with an older implementation detail. RFCs and architecture specifications define requirements and safeguards, but they serve the product goal rather than replace it.
+
+ANZU should be:
+
+- **Premium and visually finished** — restrained, coherent, smooth and deliberately designed. It should look like a mature commercial product, not an engineering dashboard.
+- **Simple by default** — models, context windows, workers, GPU allocation, task graphs and routing should remain hidden unless the owner chooses to inspect or control them.
+- **Fast when the task is simple** — deterministic/reflex execution should handle trivial operations without unnecessary large-model reasoning (`RFC-0085`, `RFC-0117`, `RFC-0127/0128`, `RFC-0171`, `RFC-0172`).
+- **Powerful when the task is difficult** — complex goals may use planning, specialist agents, multiple models, tools, browser/computer use and parallel workers.
+- **Alive and recognisable** — ANZU has a persistent visual and voice presence that communicates listening, thinking, working, speaking, waiting and error states (`RFC-0069`, `RFC-0137`, `RFC-0175–0178`, `RFC-0195`).
+- **Natural to talk to** — voice is a primary interface, with real local TTS/STT, low perceived latency, interruption support and no silent fallback masquerading as a premium voice (`RFC-0070`, `RFC-0075`, `RFC-0092`, `RFC-0111`, `RFC-0117`).
+- **Autonomous without being reckless** — routine reversible work should proceed without constant approval, while consequential actions remain controlled, auditable and reversible (`RFC-0002`, `RFC-0031`, `RFC-0071`, `RFC-0110`).
+- **Verification-driven** — ANZU should verify outcomes rather than confuse activity with success (`RFC-0026`).
+- **Local-first and owner-controlled** — local inference and storage remain first-class, with optional escalation to other nodes or cloud models according to privacy, capability, latency and cost policy.
+- **One assistant, many specialists** — personas, agents, models and machines are internal resources. The owner should normally experience a single ANZU identity (`RFC-0137`, `RFC-0173`, `RFC-0174`).
+- **Hardware-scalable** — adding a workstation, GPU node, laptop, Raspberry Pi or phone should increase available capability without increasing normal interaction complexity.
+- **Resilient** — loss of a cloud service, model, node or internet connection should degrade capability gracefully rather than make the product incomprehensible or unusable.
+
+### What already exists
+
+The current codebase already contains substantial foundations for the end state, including:
+
+- Windows desktop application and conversational owner-facing UI foundations;
+- local and OpenAI-compatible inference abstraction;
+- task execution, checkpoints, persistence and recovery;
+- native tool execution and automation controls;
+- persistent memory and project foundations;
+- ANZU persona/presence system and specialist identities (`RFC-0137`);
+- particle/morphable presence architecture and later continuous-presence work (`RFC-0069`, `RFC-0175–0178`);
+- natural/local voice foundations and explicit TTS runtime handling (`RFC-0070`, `RFC-0092`, `RFC-0111`);
+- low-latency front-response and reflex execution architecture (`RFC-0117`, `RFC-0171`, `RFC-0172`);
+- project placement and context foundations (`RFC-0121`);
+- Skill Forge for turning successful work into reusable skills (`RFC-0173`);
+- Multi-Agent Rooms for bounded parallel specialist work (`RFC-0174`);
+- autonomy policy, approval and reversibility foundations (`RFC-0002`, `RFC-0031`, `RFC-0110`);
+- explicit execution verification states (`RFC-0026`);
+- one-node swarm architecture with Orchestrator, Leader, Senior Worker and Junior Worker concepts, role preferences/forcing and host-resource budgets;
+- phone pairing, offline-model and Android presence/voice foundations (`RFC-0074`, `RFC-0108`, `RFC-0123`, `RFC-0139`, `RFC-0140`).
+
+Implementation status varies by feature: some areas are production-usable, while others still require Windows, GPU, phone or physical-device sign-off and UX refinement.
+
+### Where ANZU is going
+
+Major planned capabilities include true secure multi-node swarm execution; richer phone/WAN operation; polished installer and lifecycle management; final visual acceptance under `RFC-0195`; natural low-latency voice refinement; durable project knowledge and richer artifact handling; Agent Profiles and Specialist Packs; adaptive model/node routing; cost and privacy governors; Decision Inbox and richer authority policies; live execution maps; event-driven durable goals; **Away Mode**; autonomous coding and software maintenance; marketing, SEO, publishing and media workers; Home IoT; Household Vision; defensive infrastructure security; grid-down/offline mobile capability; and a wider integration/plugin ecosystem.
+
+The long-term system is an **owner-controlled intelligence fabric**. Models are replaceable resources. Agent identities are not permanently tied to one model. Workers are not permanently tied to one computer. ANZU decides how to use the available resources while the owner controls policy and can override placement when needed.
+
+### The implementation test
+
+A feature is not complete merely because its backend exists or an RFC checkbox can be marked done. Significant work should be tested against the following questions:
+
+1. Does it reduce the technical knowledge required from the user?
+2. Does it make ANZU faster, more capable, more reliable or easier to trust?
+3. Does it look and behave like part of the same premium product?
+4. Can a normal user understand what is happening without reading engineering documentation?
+5. Does it hide complexity by default while preserving owner control?
+6. Can ANZU recover intelligently when the happy path fails?
+7. Does ANZU verify the result rather than merely execute steps?
+8. Does it degrade gracefully when optional models, workers, nodes or network connections disappear?
+9. Does it preserve privacy and local operation wherever practical?
+10. Does it avoid unnecessary approvals and configuration?
+11. Does it remain responsive during both simple commands and long-running work?
+12. Would the design still make sense when ANZU spans several computers, a phone and the home?
+13. Is it aesthetically and ergonomically good enough to ship?
+14. Does it move ANZU toward being one coherent superassistant rather than simply adding another feature?
+
+If the final answer is **no**, the implementation is probably moving in the wrong direction even if it technically follows a lower-level specification.
+
+### Canonical product and architecture documents
+
+- [`ANZU_PRODUCT_NORTH_STAR.md`](ANZU_PRODUCT_NORTH_STAR.md) — highest-level product-intent and UX reference.
+- [`JARVIS_MASTER_PLAN.md`](JARVIS_MASTER_PLAN.md) — current implementation roadmap and RFC status.
+- [`JARVIS_EXTENSIBLE_AGENT_OS_REQUIREMENTS.md`](JARVIS_EXTENSIBLE_AGENT_OS_REQUIREMENTS.md) — long-term Agent OS, specialist-pack, routing, swarm and governance requirements.
+
+> **Finished ANZU:** an elegant, local-first, multi-device autonomous intelligence with the depth of a professional automation platform and the simplicity of a premium personal assistant. The user should not feel that they are operating the underlying swarm. They are operating **ANZU**.
+
+---
+
+## An assistant that works on your terms
+
+Jarvis brings local language models, tool execution, task management, and an approachable control interface together in one self-hosted system. Run inference on your own machine, connect an OpenAI-compatible inference server when needed, and build workflows around the tools you actually use.
 
 A public clone can start as a **household voice chatbot** (Kokoro) without a 9B/27B GGUF. Add a local model, run `bootstrap.ps1 -InstallLocalLLM`, or point at any OpenAI-compatible server when you want full agent work. The default local LLM when present is **Qwen3.5-9B Abliterated**; **Qwen3.5-27B** is Expert escalation.
 
-### The experience we are building
-
-Tell ANZU what you want accomplished. It should plan the work, use the right tools, recover when something fails, verify the result, and report clearly. You should not need to manage models, workers, or individual tool calls for every task.
-
-The goal is a polished, luxurious assistant: a calm workspace, clear progress, thoughtful typography, responsive voice, and a distinctive animated presence. Appearance and reliability are part of the same product standard. A beautiful interface must make useful work easier to understand and control.
-
-**Development snapshot · October 2026:** the repository contains the desktop portal, native tools, persistent tasks and memory, persona bindings, agent-room infrastructure, and phone integrations. Availability depends on installed models, packages, and device setup. Multi-device autonomy and the broader specialist ecosystem remain under development; code presence does not establish a verified end-to-end release.
+The project is being developed toward a larger vision: a coordinated network of devices with specialized agents, persistent services, and configurable autonomy. **The current Windows desktop agent is the foundation; the full swarm and autonomous-operator vision are ongoing development, not features promised in this release.**
 
 ## Interface
 
 | Owner HUD | Particle humanoid |
 | :---: | :---: |
-| ![ANZU owner HUD with particle humanoid](docs/screenshots/humanoid-hud.png) | ![Cinematic particle humanoid showcase](docs/screenshots/humanoid-showcase.png) |
+| ![Jarvis owner HUD with particle humanoid](docs/screenshots/humanoid-hud.png) | ![Cinematic particle humanoid showcase](docs/screenshots/humanoid-showcase.png) |
 
 | Anzu — storm bird | Nabu — owl of knowledge |
 | :---: | :---: |
 | ![Anzu storm-bird particle avatar](docs/screenshots/anzu-stormbird.png) | ![Nabu owl particle avatar](docs/screenshots/nabu-owl.png) |
 
-![Named-persona picker in the ANZU HUD](docs/screenshots/persona-gallery.png)
+![Named-persona picker in the Jarvis HUD](docs/screenshots/persona-gallery.png)
 
 The presence is a live WebGL dot cloud: it forms, breathes, reacts to assistant state, and morphs between the humanoid and each persona-specific mythical avatar.
 
-## What ANZU does
+## What Jarvis does
 
 | Capability | Description |
 | :--- | :--- |
@@ -59,36 +136,7 @@ The presence is a live WebGL dot cloud: it forms, breathes, reacts to assistant 
 | **Extensible tools** | Native tools and MCP integrations; see the tool catalog for available integrations and requirements. |
 | **Configurable access** | Keep the service on localhost by default or explicitly enable authenticated LAN access. |
 
-### Recent development foundations
-
-| Area | What is in the repository | Specification |
-| :--- | :--- | :--- |
-| **Personas and presence** | Named specialist catalog, WebGL shape bindings, appearance settings, and neural voice profiles | [RFC-0137](docs/rfcs/0137-persona-presence-shape-and-voice-binding.md) |
-| **Agent collaboration** | Agent-room supervisor, shared blackboard, history, audit, and resource governor | [RFC-0174](docs/rfcs/0174-multi-agent-rooms-blackboard-deadlock-and-handoff.md) |
-| **Local-model reliability** | Model/tool compatibility work and evaluation infrastructure | [RFC-0180](docs/rfcs/0180-local-model-agentic-reliability.md) |
-| **Long-running work** | Persistent task context and work toward bounded processing of large inputs | [RFC-0182](docs/rfcs/0182-context-and-segmented-agentic-tasks.md) |
-| **Local management** | Separate manager service and local control interface | [RFC-0196](docs/rfcs/0196-native-anzu-manager.md) |
-
-These are implementation foundations, with live Windows, model, voice, and device validation still required for their respective workflows.
-
-<details>
-<summary><strong>Meet the specialist personas</strong></summary>
-
-| Persona | Focus |
-| :--- | :--- |
-| **Anzu** | Main assistant and orchestration |
-| **Mestor** | Planning and operations |
-| **Nabu** | Memory and research |
-| **Enki** | Coding and engineering |
-| **Veles / Themis** | Threat analysis / defensive security |
-| **Aegir / Bragi** | Media / writing |
-| **Hermes** | Browser, messaging, and APIs |
-| **Heimdall / Eir** | Monitoring / household routines |
-| **Maia / Vulcan** | Audience growth / hardware and infrastructure |
-
-Personas bind presentation, voice, and specialist intent. Their names do not imply that every planned domain workflow is complete.
-
-</details>
+**On the roadmap:** a universal desktop experience, richer voice and vision, Android companionship, agent teams, multi-node scheduling, role-based device placement, security workers, and autonomous operator workflows. These are tracked in the design documents below; individual components may be experimental or incomplete.
 
 ## Getting started
 
@@ -110,7 +158,7 @@ cd ..
 
 Open **http://127.0.0.1:4780** if the portal does not open automatically.
 
-To stop ANZU:
+To stop Jarvis:
 
 ```powershell
 .\stop-jarvis.ps1
@@ -120,7 +168,7 @@ To stop ANZU:
 
 ### Everyday workflows
 
-Start ANZU with a task and wait for completion:
+Start Jarvis with a task and wait for completion:
 
 ```powershell
 .\start-jarvis.ps1 -Prompt "Inspect directory and generate project report" -Wait
@@ -136,14 +184,20 @@ The portal also includes **Guide & Workflows** for operating instructions and ta
 
 ## How it works
 
-```mermaid
-flowchart TD
-    UI["Desktop portal · voice · phone"] --> API["FastAPI control plane"]
-    API --> AG["Plan → act → verify"]
-    API --> MODEL["Local or compatible remote inference"]
-    AG --> TOOLS["Native tools · MCP · optional workers"]
-    AG <--> MEM["Tasks · memory · checkpoints"]
-    API --> OWNER["Settings · approvals · resource controls"]
+```text
+                 ┌─────────────────────────────┐
+                 │  Portal / client interfaces │
+                 └──────────────┬──────────────┘
+                                │
+                 ┌──────────────▼──────────────┐
+                 │      FastAPI control plane  │
+                 │ Tasks · tools · settings    │
+                 └───────┬─────────────┬───────┘
+                         │             │
+               ┌─────────▼──────┐  ┌───▼──────────────────┐
+               │ Agent + tools  │  │ Inference backend   │
+               │ Native / MCP   │  │ llama.cpp / remote  │
+               └────────────────┘  └──────────────────────┘
 ```
 
 The current application combines a **FastAPI backend** with a **React control portal**. Local inference uses **llama.cpp**; an OpenAI-compatible server can be configured as an alternative. A REST API provides the interface for clients and integrations. See [ARCHITECTURE.md](ARCHITECTURE.md) and [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for implementation details.
@@ -160,7 +214,7 @@ The documented reference installation uses **Windows 11 Pro, an Intel Core i7-14
 
 The portal exposes **Fast / Balanced / Quality** model profiles. Agent execution modes are separate from model profiles. See [INSTALL.md](docs/INSTALL.md) for exact model paths and setup, and [TROUBLESHOOTING.md](TROUBLESHOOTING.md) for CUDA or model-loading issues.
 
-## Where ANZU is heading
+## Project direction
 
 | Area | Direction | Reference |
 | :--- | :--- | :--- |
@@ -170,7 +224,7 @@ The portal exposes **Fast / Balanced / Quality** model profiles. Agent execution
 | **Security** | Defensive monitoring and gated security-agent design | [Security agents](SECURITY_AGENTS.md) |
 | **Additional interfaces** | Windows desktop shell, phone companion, voice, and home integration | [Windows shell](WINDOWS_SHELL.md) · [Android client](ANDROID_CLIENT.md) · [Home IoT](HOME_IOT.md) |
 
-The master plan sets priorities; newer RFCs and the code provide detail on later implementation. Read their status and acceptance criteria together rather than treating a design document as proof of a shipped feature.
+These documents contain a mixture of designs, implementation work, and future goals. **[JARVIS_MASTER_PLAN.md](JARVIS_MASTER_PLAN.md) is authoritative for priorities and implementation status.**
 
 ## Documentation
 
@@ -190,7 +244,7 @@ For the wider roadmap, see [Jarvis master plan](JARVIS_MASTER_PLAN.md) and [Jarv
 
 ## Development & contributing
 
-ANZU Superassistant is under active development. Start with [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md), then read the [development process](docs/PROCESS.md) and relevant [RFCs](docs/rfcs/) before making architectural changes.
+Jarvis is under active development. Start with [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md), then read the [development process](docs/PROCESS.md) and relevant [RFCs](docs/rfcs/) before making architectural changes.
 
 - **`main`** is the stable release branch; development work branches from **`development`** and targets it with pull requests.
 - Keep changes scoped to one RFC or development-queue item per worker.
@@ -214,7 +268,7 @@ Test commands are provided for contributors; this README does not assert that ev
 
 <div align="center">
 
-**ANZU Superassistant — your intent, carried through.**
+**Built for an AI assistant you can run, extend, and control yourself.**
 
 [Explore the documentation](docs/INSTALL.md) · [View the roadmap](JARVIS_MASTER_PLAN.md) · [Browse the code](https://github.com/Daan298261/Jarvis)
 

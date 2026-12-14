@@ -23,6 +23,7 @@ def bound_vault(tmp_path, monkeypatch):
     vault_root.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr("app.memory.obsidian_vault.data_dir", lambda: data_root)
     reset_vault_store()
+    monkeypatch.setattr("app.config.live_allowed_directories", lambda *_: [str(vault_root)])
     bind_vault(str(vault_root), init_layout=True)
     stop_watch()
     (vault_root / "Projects" / "jarvis.md").write_text(
@@ -92,6 +93,7 @@ async def test_owner_chat_vault_relevant_miss_is_not_skip_if_empty(tmp_path, mon
     vault_root.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr("app.memory.obsidian_vault.data_dir", lambda: data_root)
     reset_vault_store()
+    monkeypatch.setattr("app.config.live_allowed_directories", lambda *_: [str(vault_root)])
     bind_vault(str(vault_root), init_layout=False)
     stop_watch()
     # Empty vault (no notes indexed) — still bound.

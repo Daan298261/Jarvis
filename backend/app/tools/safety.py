@@ -115,6 +115,36 @@ def needs_confirmation(
     return risk == RiskLevel.IRREVERSIBLE or is_destructive_operation(tool_name, arguments, command)
 
 
+_OWNER_LOOPBACK_NAMES = frozenset({"localhost", "host.docker.internal", "router", "gateway"})
+_OWNER_LOCAL_NAME_SUFFIXES = (".local", ".home.arpa", ".lan", ".localhost")
+_OWNER_PRIVATE_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+)
+
+
+def is_owner_local_host(host: str) -> bool:
+    """True for this PC or the private LAN — not a public internet hostname.
+
+    Includes RFC1918, loopback, link-local, single-label LAN names, mDNS
+    (.local / .lan / .home.arpa), and RFC 6761 ``*.localhost`` (Win11 WSL is
+    ``wsl.localhost``; Docker Desktop is ``host.docker.internal``).
+    """
+    text = (host or "").strip().lower().rstrip(".").split("%", 1)[0]
+    if not text or "/" in text or "\\" in text or "@" in text:
+        return False
+    if text in _OWNER_LOOPBACK_NAMES:
+        return True
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return text.endswith(_OWNER_LOCAL_NAME_SUFFIXES) or "." not in text
+    return bool(ip.is_loopback or ip.is_link_local or any(ip in net for net in _OWNER_PRIVATE_NETS))
+
+
 def _unc_host(path: str) -> str | None:
     text = str(path or "").replace("/", "\\")
     if not text.startswith("\\\\"):
@@ -126,22 +156,11 @@ def _unc_host(path: str) -> str | None:
 
 
 def _private_lan_unc(path: str) -> bool:
-    """Only named LAN shares; never silently send credentials to WAN UNC hosts."""
+    """Owner-local shares (LAN NAS, WSL, Docker); never silently send credentials to WAN UNC hosts."""
     host = _unc_host(path)
     if not host:
         return False
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        return host == "localhost" or host.endswith((".local", ".home.arpa", ".lan")) or "." not in host
-    return (
-        ip.is_loopback
-        or ip.is_link_local
-        or ip in ipaddress.ip_network("10.0.0.0/8")
-        or ip in ipaddress.ip_network("172.16.0.0/12")
-        or ip in ipaddress.ip_network("192.168.0.0/16")
-        or ip in ipaddress.ip_network("fc00::/7")
-    )
+    return is_owner_local_host(host)
 
 
 def _is_unc_path(path: str) -> bool:
@@ -174,24 +193,25 @@ def path_is_under_root(candidate: str, root: str) -> bool:
 
 def resolve_allowed_path(path: str, allowed: list[str]) -> Path:
     raw = reject_unsafe_path_text(path)
+    if raw.replace("/", "\\").startswith(("\\\\.\\", "\\\\?\\")):
+        raise PermissionError("Windows device namespace paths are not allowed")
     if _is_unc_path(raw):
+        normalized = ntpath.normpath(raw.replace("/", "\\"))
         if LOCAL_NETWORK_SCOPE in allowed and _private_lan_unc(raw):
             # Normalize .. lexically within the share; Path.resolve would contact
             # the remote host before authorization and can stall an offline share.
-            normalized = ntpath.normpath(raw.replace("/", "\\"))
             if os.name == "nt":
                 return Path(normalized)
             return Path("//" + normalized.lstrip("\\").replace("\\", "/"))
         explicit = any(
             _is_unc_path(root)
-            and PureWindowsPath(raw.replace("/", "\\")).is_relative_to(
-                PureWindowsPath(root.replace("/", "\\"))
+            and PureWindowsPath(normalized).is_relative_to(
+                PureWindowsPath(ntpath.normpath(root.replace("/", "\\")))
             )
             for root in allowed
         )
         if not explicit:
             raise PermissionError(f"Path {raw} is outside allowed directories")
-        normalized = ntpath.normpath(raw.replace("/", "\\"))
         if os.name == "nt":
             return Path(normalized)
         return Path("//" + normalized.lstrip("\\").replace("\\", "/"))

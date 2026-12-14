@@ -12,6 +12,7 @@ import psutil
 from openai import APIStatusError
 
 from ..config import AppSettings, load_settings, logs_dir
+from ..engine_mode import require_model
 from ..persona.pack import compact_identity_instructions, inject_compact_identity_messages, persona_instructions
 from ..providers.base import ChatMessage
 from ..providers.openai_compat import OpenAICompatProvider
@@ -30,14 +31,28 @@ from .context_window import (
     n_keep_overflow_message,
     parse_n_keep_overflow,
 )
+from .loaded_models import LLAMA_SERVER, LMSTUDIO, LOADED, OLLAMA, WORKER
 from .inference_prompt import sanitize_messages_for_inference
-from .profiles import ModelProfile, declared_profiles, profile_gguf, qwen38_9b_profile, resolve_mmproj, resolve_profile
+from .profiles import (
+    PROFILES,
+    ModelProfile,
+    declared_profiles,
+    profile_from_gguf_path,
+    profile_gguf,
+    qwen38_9b_profile,
+    resolve_mmproj,
+    resolve_profile,
+)
 from .prompt_budget import (
     ModelCapacityExceeded,
+    estimate_prompt_tokens,
     is_context_overflow,
     prepare_inference,
     recover_context_after_overflow,
+    server_context_limit,
 )
+from .request_lease import RequestLease
+from .stream_deadlines import compute_chat_call_deadline_ms, compute_chat_stream_deadlines
 
 
 def resolve_vision(settings: AppSettings, requested: bool | None = None) -> bool:
@@ -71,6 +86,7 @@ class InferenceState:
     host: str = "127.0.0.1"
     port: int = 8088
     context_size: int = 16384
+    requested_context_size: int = 0
     server_n_ctx: int = 0
     gpu_layers: str = "fit"
     flash_attn: str = "auto"
@@ -89,6 +105,22 @@ class InferenceState:
     advertised_models: list[str] | None = None
     health_path: str = ""
     remote_model: str = ""
+    gguf_path: str = ""
+    # Set by the HUD Unload model button; only a user turn or an explicit Load lifts it.
+    manually_unloaded: bool = False
+
+
+def IDLE_UNLOAD_explicit_pending() -> bool:
+    from .idle_unload import IDLE_UNLOAD
+
+    return IDLE_UNLOAD.consume_explicit_load()
+
+
+class ModelManuallyUnloaded(RuntimeError):
+    """A background path tried to load a model after the owner pressed Unload model."""
+
+    def __init__(self) -> None:
+        super().__init__("Model was manually unloaded. Use Load to start a model again.")
 
 
 def _with_context(profile: ModelProfile, context_size: int) -> ModelProfile:
@@ -100,6 +132,30 @@ def _default_load_context(profile: ModelProfile) -> int:
     if profile.name == "fast":
         return min(8192, cap)
     return min(32768, cap)
+
+
+def _profile_from_gguf_or_name(
+    settings: AppSettings,
+    profile_name: str | None,
+    *,
+    gguf_path: str | None = None,
+    stored_gguf: str = "",
+    context_size: int | None = None,
+) -> ModelProfile:
+    requested = (profile_name or "").strip()
+    path = str(gguf_path or "").strip()
+    if not path:
+        if requested in PROFILES:
+            path = ""
+        else:
+            path = str(stored_gguf or "").strip()
+    if path:
+        profile = profile_from_gguf_path(Path(path))
+    else:
+        profile = resolve_profile(requested or settings.inference.profile)
+    if context_size:
+        profile = _with_context(profile, int(context_size))
+    return profile
 
 
 def _message_text(message: ChatMessage) -> str:
@@ -219,7 +275,28 @@ class InferenceManager:
         self.state = InferenceState()
         self.backend: InferenceBackend | None = None
         self._lock = asyncio.Lock()
+        self._request_lease = RequestLease()
+        self._attach_ok = False  # set only inside load() for an explicit owner Load
         self.provider: OpenAICompatProvider | None = None
+        self._loaded_profile: ModelProfile | None = None
+
+    def _active_profile(
+        self,
+        settings: AppSettings,
+        profile_name: str | None = None,
+        *,
+        gguf_path: str | None = None,
+        context_size: int | None = None,
+    ) -> ModelProfile:
+        return _profile_from_gguf_or_name(
+            settings,
+            profile_name or settings.inference.profile,
+            gguf_path=gguf_path if gguf_path is not None else (
+                settings.inference.gguf_path if profile_name is None else None
+            ),
+            stored_gguf=settings.inference.gguf_path,
+            context_size=context_size,
+        )
 
     def base_url(self, settings: AppSettings) -> str:
         return f"http://{settings.inference.host}:{settings.inference.port}/v1"
@@ -230,7 +307,7 @@ class InferenceManager:
             return chosen
         if advertised:
             return advertised[0]
-        profile = resolve_profile(self.state.profile or settings.inference.profile)
+        profile = self._active_profile(settings)
         return profile.alias or "Qwen3.5-9B"
 
     def provider_api_key(self, settings: AppSettings) -> str:
@@ -350,10 +427,44 @@ class InferenceManager:
         settings: AppSettings | None = None,
         working_state_block: str | None = None,
     ):
+        require_model(settings)
         if not self.provider:
             raise RuntimeError("Inference model is not loaded")
+        async with self._request_lease.shared():
+            self._mark_used()  # this model was just used: reset ITS idle clock only
+            try:
+                return await self._chat_holding_lease(
+                    messages,
+                    tools=tools,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    max_tokens=max_tokens,
+                    thinking=thinking,
+                    extra=extra,
+                    settings=settings,
+                    working_state_block=working_state_block,
+                )
+            finally:
+                self._mark_used()
+                await self._keep_alive_touch()
+
+    async def _chat_holding_lease(
+        self,
+        messages: list[Any],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        max_tokens: int | None = None,
+        thinking: bool | None = None,
+        extra: dict[str, Any] | None = None,
+        settings: AppSettings | None = None,
+        working_state_block: str | None = None,
+    ):
         app_settings = settings or load_settings()
-        profile = resolve_profile(self.state.profile or app_settings.inference.profile)
+        profile = self._active_profile(app_settings)
         typed = [
             message if isinstance(message, ChatMessage) else ChatMessage(role="user", content=str(message))
             for message in messages
@@ -424,8 +535,13 @@ class InferenceManager:
                     max_tokens=max_tokens,
                     thinking=thinking,
                     extra=extra_payload,
+                    **self._chat_call_budget(app_settings, prepared, max_tokens),
                 )
             except APIStatusError as exc:
+                reported_limit = server_context_limit(exc)
+                if reported_limit:
+                    self.adopt_server_n_ctx(reported_limit)
+                    typed = self.prepare_chat_messages(typed, max_tokens=max_tokens)
                 if is_n_keep_overflow(getattr(exc, "body", None)) or is_n_keep_overflow(exc):
                     if not self._adopt_n_keep_overflow(exc):
                         raise
@@ -454,6 +570,7 @@ class InferenceManager:
                         max_tokens=max_tokens,
                         thinking=thinking,
                         extra=extra_payload,
+                        **self._chat_call_budget(app_settings, prepared, max_tokens),
                     )
                 if is_context_overflow(exc) and overflow_retries < 1:
                     overflow_retries += 1
@@ -470,6 +587,35 @@ class InferenceManager:
                         continue
                 raise
 
+    def _chat_call_budget(self, settings: AppSettings, messages: list[ChatMessage], max_tokens: int | None = None) -> dict[str, Any]:
+        """Deadline for one non-streaming completion, scaled like the stream budgets."""
+        prompt_tokens = estimate_prompt_tokens(messages)
+        return {
+            "call_deadline_ms": compute_chat_call_deadline_ms(
+                settings.inference,
+                prompt_tokens=prompt_tokens,
+                prompt_tps=self.state.prompt_tps,
+                max_tokens=max_tokens if max_tokens is not None else 1024,
+                generation_tps=self.state.generation_tps,
+            ),
+            "stream_lane": "worker",
+            "prompt_token_estimate": prompt_tokens,
+        }
+
+    def _chat_stream_deadlines(self, settings: AppSettings, messages: list[ChatMessage]) -> dict[str, Any]:
+        prompt_tokens = estimate_prompt_tokens(messages)
+        first_ms, idle_ms = compute_chat_stream_deadlines(
+            settings.inference,
+            prompt_tokens=prompt_tokens,
+            prompt_tps=self.state.prompt_tps,
+        )
+        return {
+            "first_token_deadline_ms": first_ms,
+            "idle_deadline_ms": idle_ms,
+            "stream_lane": "worker",
+            "prompt_token_estimate": prompt_tokens,
+        }
+
     async def chat_stream(
         self,
         messages: list[Any],
@@ -483,10 +629,43 @@ class InferenceManager:
         settings: AppSettings | None = None,
         working_state_block: str | None = None,
     ) -> AsyncIterator[str]:
+        require_model(settings)
         if not self.provider:
             raise RuntimeError("Inference model is not loaded")
+        async with self._request_lease.shared():
+            self._mark_used()  # this model was just used: reset ITS idle clock only
+            try:
+                async for delta in self._chat_stream_holding_lease(
+                    messages,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    max_tokens=max_tokens,
+                    thinking=thinking,
+                    extra=extra,
+                    settings=settings,
+                    working_state_block=working_state_block,
+                ):
+                    yield delta
+            finally:
+                self._mark_used()
+                await self._keep_alive_touch()
+
+    async def _chat_stream_holding_lease(
+        self,
+        messages: list[Any],
+        *,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        max_tokens: int | None = None,
+        thinking: bool | None = False,
+        extra: dict[str, Any] | None = None,
+        settings: AppSettings | None = None,
+        working_state_block: str | None = None,
+    ) -> AsyncIterator[str]:
         app_settings = settings or load_settings()
-        profile = resolve_profile(self.state.profile or app_settings.inference.profile)
+        profile = self._active_profile(app_settings)
         typed = [
             message if isinstance(message, ChatMessage) else ChatMessage(role="user", content=str(message))
             for message in messages
@@ -516,10 +695,15 @@ class InferenceManager:
                     max_tokens=max_tokens,
                     thinking=thinking,
                     extra=extra_payload,
+                    **self._chat_stream_deadlines(app_settings, prepared),
                 ):
                     yield delta
                 return
             except APIStatusError as exc:
+                reported_limit = server_context_limit(exc)
+                if reported_limit:
+                    self.adopt_server_n_ctx(reported_limit)
+                    typed = self.prepare_chat_messages(typed, max_tokens=max_tokens)
                 if is_n_keep_overflow(getattr(exc, "body", None)) or is_n_keep_overflow(exc):
                     if not self._adopt_n_keep_overflow(exc):
                         raise
@@ -537,6 +721,7 @@ class InferenceManager:
                         max_tokens=max_tokens,
                         thinking=thinking,
                         extra=extra_payload,
+                        **self._chat_stream_deadlines(app_settings, prepared),
                     ):
                         yield delta
                     return
@@ -565,29 +750,103 @@ class InferenceManager:
         context_size: int | None = None,
         force: bool = False,
         vision: bool | None = None,
+        gguf_path: str | None = None,
     ) -> InferenceState:
+        require_model(settings)
+        self._guard_background_load()
+        if profile_name is None:
+            profile_name = settings.inference.profile
+            if gguf_path is None:
+                gguf_path = settings.inference.gguf_path or None
         async with self._lock:
-            profile = resolve_profile(profile_name or settings.inference.profile)
-            if context_size:
-                profile = _with_context(profile, int(context_size))
-            backend = resolve_backend(settings)
-            same = (
-                not force
-                and self.backend
-                and self.state.loaded
-                and self.state.profile == profile.name
-                and self.backend.name == backend.name
-                and int(self.state.context_size or 0) >= int(profile.context_size or 0)
-                and (not vision or self.state.vision_loaded)
-            )
-            if same:
-                return self.state
-            return await self._load_locked(
-                settings,
-                profile.name,
-                context_size=context_size or profile.context_size,
-                vision=vision,
-            )
+            # An explicit owner Load is consumed by the very next load call, whether or not it reaches the attach.
+            self._attach_ok = IDLE_UNLOAD_explicit_pending()
+            try:
+                profile = await asyncio.to_thread(self._active_profile,
+                    settings,
+                    profile_name,
+                    gguf_path=gguf_path,
+                    context_size=context_size,
+                )
+                backend = resolve_backend(settings)
+                model = profile_gguf(profile)
+                same = (
+                    not force
+                    and self.backend
+                    and self.state.loaded
+                    and self.state.profile == profile.name
+                    and self.state.model_path == (str(model) if backend.requires_local_files else "")
+                    and self.backend.name == backend.name
+                    and self._same_endpoint(settings)
+                    and int((self.state.context_size if backend.manages_process else self.state.requested_context_size) or 0) >= int(profile.context_size or 0)
+                    and (not vision or self.state.vision_loaded)
+                )
+                if same:
+                    return self.state
+                return await self._load_locked(
+                    settings,
+                    profile.name,
+                    context_size=context_size or profile.context_size,
+                    vision=vision,
+                    force=force,
+                    gguf_path=gguf_path if gguf_path is not None else (profile.absolute_path or None),
+                )
+            finally:
+                self._attach_ok = False
+
+    def _guard_background_load(self) -> None:
+        """After the owner pressed Unload model nothing reloads in the background.
+
+        A user turn or an explicit Load lifts ``manually_unloaded`` first
+        (``IdleUnload.touch`` / ``explicit_load``), so only background callers stop here.
+        """
+        if self.state.manually_unloaded:
+            raise ModelManuallyUnloaded()
+
+    async def _keep_alive_touch(self) -> None:
+        """After a turn: an Ollama model served over ``/v1`` gets a native keep-alive touch (never loads)."""
+        provider = self.provider
+        if provider is None or self.state.backend != "ollama":
+            return
+        from .keep_alive import touch_ollama_if_resident
+
+        await touch_ollama_if_resident(str(getattr(provider, "base_url", "")), str(getattr(provider, "model", "")),
+                                       str(getattr(provider, "api_key", "") or ""))
+
+    def _mark_used(self) -> None:
+        """A turn used this model: reset *its* idle clock. Never records a model (no ledger entry is created here)."""
+        if self.state.manages_process:
+            if self.state.loaded:
+                LOADED.touch(LLAMA_SERVER, WORKER)
+        elif self.state.backend in {OLLAMA, LMSTUDIO} and self.state.loaded:
+            model = self.state.remote_model or str(getattr(self.provider, "model", "") or "")
+            if model:
+                LOADED.touch(self.state.backend, model)
+
+    def _register_loaded(self, *, attach: bool = False) -> None:
+        """Record a model ANZU started.
+
+        A managed llama-server worker is always ANZU's own start. An Ollama / LM Studio model the owner
+        started and ANZU merely attached to is **not** ANZU-loaded (RFC-0225 / RFC-0228 managed-mode rule):
+        it is recorded only when ``attach`` says an explicit owner Load asked for it (its own warm / load
+        request records it as well), never from a chat, a poll or a background attach.
+        """
+        if self.state.manages_process:
+            if self.state.loaded:
+                LOADED.record(LLAMA_SERVER, WORKER)
+        elif attach and self.state.backend in {OLLAMA, LMSTUDIO} and self.state.loaded:
+            model = self.state.remote_model or str(getattr(self.provider, "model", "") or "")
+            if model:
+                LOADED.record(self.state.backend, model)
+
+    def _same_endpoint(self, settings: AppSettings) -> bool:
+        return bool(
+            self.state.host == settings.inference.host
+            and self.state.port == settings.inference.port
+            and self.state.remote_model == self.provider_model(settings, self.state.advertised_models)
+            and self.backend
+            and self.backend.settings.inference.api_key == settings.inference.api_key
+        )
 
     async def ensure_runtime(
         self,
@@ -598,6 +857,8 @@ class InferenceManager:
         vision: bool = False,
     ) -> InferenceState:
         """Reload only when context must grow or vision must be attached."""
+        require_model(settings)
+        self._guard_background_load()
         async with self._lock:
             if not self.state.loaded or not self.provider:
                 return await self._load_locked(
@@ -625,9 +886,10 @@ class InferenceManager:
         """Attach mmproj for an in-flight vision request. Does not keep it at idle."""
         if self.state.vision_loaded:
             return self.state
+        self._guard_background_load()
         manages = bool(self.backend and getattr(self.backend, "manages_process", False))
         if not manages:
-            profile = resolve_profile(self.state.profile or settings.inference.profile)
+            profile = self._active_profile(settings)
             projector = resolve_mmproj(profile)
             self.state.vision_loaded = True
             self.state.vision = True
@@ -678,8 +940,41 @@ class InferenceManager:
         context_size: int | None,
         vision: bool | None,
         force: bool = False,
+        gguf_path: str | None = None,
     ) -> InferenceState:
-        profile = resolve_profile(profile_name or settings.inference.profile)
+        self._guard_background_load()
+        try:
+            return await self._load_impl(
+                settings, profile_name, context_size=context_size, vision=vision,
+                force=force, gguf_path=gguf_path,
+            )
+        except (Exception, asyncio.CancelledError) as exc:
+            if self.state.loading:
+                self.state.loading = False
+                self.state.loaded = False
+                self.provider = None
+                self.state.last_error = str(exc) or "Model loading was cancelled"
+                self._invalidate_status_cache()
+            raise
+
+    async def _load_impl(
+        self,
+        settings: AppSettings,
+        profile_name: str | None,
+        *,
+        context_size: int | None,
+        vision: bool | None,
+        force: bool = False,
+        gguf_path: str | None = None,
+    ) -> InferenceState:
+        require_model(settings)
+        self._guard_background_load()
+        profile = await asyncio.to_thread(self._active_profile,
+            settings,
+            profile_name,
+            gguf_path=gguf_path,
+            context_size=context_size,
+        )
         backend = resolve_backend(settings)
         model = profile_gguf(profile)
         want_vision = self._vision_requested(settings, vision)
@@ -701,14 +996,19 @@ class InferenceManager:
             and self.backend
             and self.state.loaded
             and self.state.profile == profile.name
+            and self.state.model_path == (str(model) if backend.requires_local_files else "")
             and self.backend.name == backend.name
-            and (self.state.context_size or 0) >= want_context
+            and self._same_endpoint(settings)
+            and ((self.state.context_size if backend.manages_process else self.state.requested_context_size) or 0) >= want_context
             and (not want_vision or self.state.vision_loaded)
         )
         if reusable:
             return self.state
 
         self._apply_profile_state(settings, profile, backend, model, want_context, want_vision)
+        self.state.loading = True
+        self.state.loaded = False
+        self.state.last_error = ""
 
         probe_timeout = 8.0 if not backend.manages_process else 6.0
         probe = await probe_remote_server(
@@ -727,6 +1027,7 @@ class InferenceManager:
             self.state.loaded = True
             self.state.loading = False
             self.state.pid = backend.pid
+            self._register_loaded(attach=self._attach_ok)
             await self.refresh_resources()
             self._invalidate_status_cache()
             return self.state
@@ -764,6 +1065,7 @@ class InferenceManager:
         self.state.pid = backend.pid
         if not ready:
             self.state.loading = False
+            self.provider = None
             self.state.last_error = f"{backend.name} did not become ready"
             detail = (
                 f". See {logs_dir() / 'llama-server.log'}"
@@ -779,6 +1081,7 @@ class InferenceManager:
         self.state.loading = False
         self.state.load_time_seconds = round(time.time() - started, 2)
         self.provider = self._make_provider(settings, advertised)
+        self._register_loaded(attach=self._attach_ok)
         await self.refresh_resources()
         self._invalidate_status_cache()
         return self.state
@@ -792,9 +1095,11 @@ class InferenceManager:
         context_size: int,
         vision: bool,
     ) -> None:
+        self._loaded_profile = profile
         self.state.profile = profile.name
         self.state.quant = profile.quant
         self.state.model_path = str(model) if backend.requires_local_files else ""
+        self.state.gguf_path = str(profile.absolute_path or "") if backend.requires_local_files else ""
         projector = resolve_mmproj(profile) if vision else None
         self.state.vision_loaded = bool(vision and projector is not None)
         self.state.mmproj_path = str(projector) if self.state.vision_loaded else ""
@@ -803,6 +1108,7 @@ class InferenceManager:
         self.state.host = settings.inference.host
         self.state.port = settings.inference.port
         self.state.context_size = int(context_size or profile.context_size)
+        self.state.requested_context_size = int(context_size or profile.context_size)
         self.state.backend = backend.name
         self.state.manages_process = backend.manages_process
         self.state.family = profile.family
@@ -814,7 +1120,8 @@ class InferenceManager:
         self.state.advertised_models = list(probe.get("models") or [])
         self.state.health_path = str(probe.get("health_path") or "")
         self.state.remote_model = self.provider_model(settings, self.state.advertised_models)
-        live = int(probe.get("n_ctx") or probe.get("context_size") or 0)
+        loaded_contexts = probe.get("loaded_model_contexts") or {}
+        live = int(loaded_contexts.get(self.state.remote_model) or probe.get("n_ctx") or probe.get("context_size") or 0)
         if live > 0:
             self.adopt_server_n_ctx(live)
 
@@ -840,27 +1147,69 @@ class InferenceManager:
         except Exception:
             pass
 
-    async def apply_context(self, settings: AppSettings, context_size: int, *, allow_shrink: bool = False) -> int:
+    def mark_unloaded(self, error: str = "") -> None:
+        """Reflect that the live instance is gone. Does not talk to the server."""
+        self.provider = None
+        self.state.loaded = False
+        self.state.loading = False
+        self.state.last_error = error
+        self.state.server_n_ctx = 0
+        self._invalidate_status_cache()
+
+    async def apply_context(
+        self,
+        settings: AppSettings,
+        context_size: int,
+        *,
+        allow_shrink: bool = False,
+        allow_reload: bool = False,
+    ) -> int:
         """Set the live context window. Mid-task callers pass allow_shrink=False so we only grow.
 
-        External servers cannot grow past the loaded slot. Never inflate context_size
-        above server_n_ctx (the 4k LM Studio / llama.cpp case).
+        Local LM Studio may reload an idle instance only when ``allow_reload`` is true
+        (turn start). Mid-turn callers compact or trim; they never unload that server.
+        Other external servers stay capped at their actual loaded slot.
+
+        A Jarvis-owned llama.cpp process is different: the slot it booted with is
+        not a ceiling. Growing past ``server_n_ctx`` reloads that process at the
+        requested window, up to the hardware cap the caller already chose.
         """
         target = int(context_size or 0)
         if target <= 0:
             return int(self.state.context_size or 0)
         live_cap = int(self.state.server_n_ctx or 0)
-        if live_cap > 0:
+        manages = bool(self.backend and getattr(self.backend, "manages_process", False))
+        if allow_reload and target > live_cap and self.state.backend in LMSTUDIO_ALIASES:
+            from .lmstudio_context import LocalContextRestoreError, grow_local_instance
+            identifier = getattr(self.provider, "model", "")
+            try:
+                grown = await grow_local_instance(
+                    settings,
+                    target,
+                    identifier,
+                    lease=self._request_lease,
+                    on_unloaded=self.mark_unloaded,
+                )
+            except LocalContextRestoreError as exc:
+                if self.state.loaded:
+                    self.mark_unloaded(str(exc))
+                raise
+            if grown:
+                self.state.server_n_ctx = grown
+                self.state.context_size = grown
+                live_cap = grown
+        # External servers cannot grow past the slot they already loaded.
+        # Managed llama.cpp can, so do not clamp before the reload below.
+        if live_cap > 0 and not manages:
             target = min(target, live_cap)
         current = int(self.state.context_size or 0)
-        if live_cap > 0 and current > live_cap:
+        if live_cap > 0 and current > live_cap and not manages:
             self.state.context_size = live_cap
             current = live_cap
         if current == target:
             return current
         if not allow_shrink and current >= target and current > 0:
             return current
-        manages = bool(self.backend and getattr(self.backend, "manages_process", False))
         if not manages:
             self.state.context_size = target
             return target
@@ -919,7 +1268,7 @@ class InferenceManager:
     def live_state_overlay(self) -> dict[str, Any]:
         """Cheap in-memory fields for status-cache readers (no GPU/HTTP probes)."""
         settings = load_settings()
-        profile = resolve_profile(self.state.profile or settings.inference.profile)
+        profile = self._loaded_profile or PROFILES.get(settings.inference.profile, PROFILES["fast"])
         active_model = None
         if self.state.loaded:
             active_model = (
@@ -930,6 +1279,7 @@ class InferenceManager:
         return {
             "loaded": self.state.loaded,
             "loading": self.state.loading,
+            "manually_unloaded": self.state.manually_unloaded,
             "last_error": self.state.last_error,
             "profile": self.state.profile or profile.name,
             "pid": self.state.pid,
@@ -959,7 +1309,7 @@ class InferenceManager:
         return self._assemble_snapshot(settings, healthy=False)
 
     def _assemble_snapshot(self, settings: AppSettings, *, healthy: bool) -> dict[str, Any]:
-        profile = resolve_profile(self.state.profile or settings.inference.profile)
+        profile = self._active_profile(settings)
         context_target = min(
             int(settings.inference.context_size or 32768),
             int(profile.context_size or 32768),
@@ -975,6 +1325,7 @@ class InferenceManager:
         return {
             "loaded": self.state.loaded,
             "loading": self.state.loading,
+            "manually_unloaded": self.state.manually_unloaded,
             "healthy": bool(healthy),
             "active_model": (
                 (self.provider.model if self.provider else self.provider_model(settings, self.state.advertised_models))
@@ -1044,7 +1395,7 @@ class InferenceManager:
         healthy = False
         if self.provider:
             healthy = await self.provider.health()
-        return self._assemble_snapshot(settings, healthy=healthy)
+        return await asyncio.to_thread(self._assemble_snapshot, settings, healthy=healthy)
 
     async def snapshot(self, settings: AppSettings, *, live: bool = False) -> dict[str, Any]:
         """Status readers prefer the cached monitor snapshot unless ``live=True``.
@@ -1062,9 +1413,13 @@ class InferenceManager:
     async def record_timings(self, timings: dict[str, Any]) -> None:
         if not timings:
             return
-        predicted = timings.get("predicted_per_second") or timings.get("predicted_n")
+        predicted = timings.get("predicted_per_second")
+        if not predicted:
+            count, elapsed_ms = timings.get("predicted_n"), timings.get("predicted_ms")
+            if isinstance(count, (int, float)) and isinstance(elapsed_ms, (int, float)) and elapsed_ms > 0:
+                predicted = count * 1000.0 / elapsed_ms
         prompt = timings.get("prompt_per_second")
-        if isinstance(predicted, (int, float)):
+        if isinstance(predicted, (int, float)) and predicted > 0:
             self.state.generation_tps = round(float(predicted), 2)
         if isinstance(prompt, (int, float)):
             self.state.prompt_tps = round(float(prompt), 2)

@@ -6,11 +6,14 @@ import contextlib
 import hashlib
 import json
 import logging
+import re
 import time
 import uuid
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
 log = logging.getLogger("jarvis.agent.loop")
 
@@ -20,7 +23,7 @@ from ..coding.usage import record_task_usage
 from ..config import AppSettings, load_settings
 from sqlalchemy import func, select, update
 
-from ..db.models import Checkpoint, Task, ToolCallRecord, utcnow
+from ..db.models import Checkpoint, Task, TaskEvent, ToolCallRecord, utcnow
 from ..db.session import SessionLocal
 from ..events import BUS
 from ..inference.backends import is_inference_template_error
@@ -36,8 +39,14 @@ from ..inference.prompt_budget import (
     recover_context_after_overflow,
 )
 from ..inference.vision import messages_need_vision, should_load_vision
-from .durable_execution.repository import get_task_status, last_committed_step_key
-from .durable_execution.runner import run_model_step, run_tool_step
+from .durable_execution.repository import (
+    InputsChanged,
+    RunNotRecoverable,
+    StepSuperseded,
+    get_task_status,
+    last_committed_step_key,
+)
+from .durable_execution.runner import MODEL_INPUTS_CHANGED, run_model_step, run_tool_step
 from ..providers.base import ChatMessage, ChatResult, parse_tool_arguments, tool_arguments_valid
 from ..providers.openai_compat import OpenAICompatProvider
 from ..providers.tool_call_compat import validate_turn_calls
@@ -55,7 +64,7 @@ from ..policy.undo_restore import capture_prior_for_effect
 from ..tools.exposure import ToolExposure
 from ..tools.registry import REGISTRY
 from ..tools.safety import RiskLevel, classify_command, is_destructive_operation, needs_confirmation
-from .chat_turns import visible_chat_turns
+from .chat_turns import internal_user_message, visible_chat_turns
 from .compaction import (
     compact_history,
     deserialize_messages,
@@ -63,7 +72,7 @@ from .compaction import (
     serialize_messages,
     SUMMARY_MARKER,
 )
-from .context_policy import initial_context_size, next_context_size
+from .context_policy import initial_context_size, next_context_size, profile_cap
 from .metrics import LiveTaskMetrics
 from .model_policy import select_context_size, task_needs_vision
 from .coding_workers import (
@@ -123,6 +132,7 @@ from .planning import (
     resolve_execution_policy,
     select_best_plan,
 )
+from ..tts.persona_speech import speech_lane_for_model
 from ..persona.chat_delivery import (
     clear_stream_speak_state,
     mark_stream_spoken,
@@ -130,6 +140,7 @@ from ..persona.chat_delivery import (
     pending_chat_tts_text,
     publish_owner_text,
     stream_speak_offset,
+    stream_spoken_prefix,
 )
 from ..persona.acknowledgements import task_acknowledgement
 from ..persona.narrator import forget_task, plain_failure, speak_outcome, speak_progress
@@ -138,16 +149,26 @@ from ..persona.think_aloud import run_with_think_aloud
 from ..persona.weather import weather_system_message
 from ..providers.completion_text import empty_generation_error
 from .front_responder import (
+    QueueSentenceWatch,
+    ack_is_held,
     classify_front_action,
     enforce_front_safety,
     fallback_text_for_action,
+    front_worker_should_overlap,
     generate_front_reply,
     is_safe_front_speech,
     last_front_timing,
+    live_text_update,
     note_front_audio,
+    note_worker_first_sentence,
+    open_worker_sentence_watch,
+    close_worker_sentence_watch,
     run_two_lane_chat,
+    should_prefetch_turn_retrieval,
     spawn_context_expand_keep_busy,
+    wait_for_late_ack,
     worker_required,
+    first_sentence_ready,
 )
 from .task_fastpath import (
     TERMINAL_FRONT_ACTIONS,
@@ -197,8 +218,11 @@ from .self_dev import KillSwitchActive, kill_switch_active
 
 
 def _environment_block(settings: AppSettings) -> str:
+    from ..config import live_allowed_directories
+
     home = Path.home()
-    allowed = "\n".join(f"- {p}" for p in (settings.allowed_directories or []))
+    roots = live_allowed_directories(settings.allowed_directories)
+    allowed = "\n".join(f"- {p}" for p in roots)
     return (
         "\n\nEnvironment:\n"
         f"- Windows user profile: {home}\n"
@@ -251,6 +275,62 @@ def _latest_user_text(messages: list[ChatMessage], fallback: str = "") -> str:
         if text.strip():
             return text.strip()
     return (fallback or "").strip()
+
+
+def _latest_owner_text(messages: list[ChatMessage], fallback: str = "") -> str:
+    """Owner utterance. Internal instructions do not replace it."""
+    from .chat_turns import INTERNAL_AUDIENCE, is_internal_instruction, owner_visible_user_text
+
+    for message in reversed(messages or []):
+        if message.role != "user":
+            continue
+        if str(getattr(message, "audience", "") or "") == INTERNAL_AUDIENCE:
+            continue
+        text = message.content if isinstance(message.content, str) else ""
+        visible = owner_visible_user_text(text)
+        if not visible or is_internal_instruction(visible):
+            continue
+        return visible.strip()
+    return (fallback or "").strip()
+
+
+def _tool_grant_prompt(messages: list[ChatMessage], fallback: str = "") -> str:
+    """Owner request plus the latest instruction.
+
+    Memory grants follow the owner. Plan text still counts so a later
+    request_tools expansion (browser, terminal) is not ranked out.
+    """
+    owner = _latest_owner_text(messages, fallback)
+    latest = _latest_user_text(messages, "")
+    parts: list[str] = []
+    for part in (owner, latest):
+        text = (part or "").strip()
+        if text and text not in parts:
+            parts.append(text)
+    return "\n\n".join(parts) or (fallback or "").strip()
+
+
+def _pin_granted_schemas(schemas: list[dict] | None, working: WorkingState, prompt: str) -> list[dict] | None:
+    """Keep explicit grants inside the small-model schema cap."""
+    if not schemas:
+        return schemas
+    from ..memory.owner_facts import is_memory_recall_request, is_memory_store_request
+
+    required = [str(name) for name in (working.requested_tools or []) if str(name).strip()]
+    if is_memory_store_request(prompt) or is_memory_recall_request(prompt):
+        if "vault_memory" not in required:
+            required.append("vault_memory")
+    have = {str(item.get("function", {}).get("name") or "") for item in schemas}
+    pinned = list(schemas)
+    for name in required:
+        if name in have:
+            continue
+        tool = REGISTRY.tools.get(name)
+        if tool is None or not tool.enabled:
+            continue
+        pinned.append(tool.schema())
+        have.add(name)
+    return pinned
 
 
 def _authorization_observation(result: AuthorizationResult) -> str:
@@ -323,6 +403,11 @@ def _side_effect_decision(
     )
 
 
+def tool_results_fallback(working: WorkingState, reason: str) -> str:
+    observations = "\n\n".join(working.observations[-3:])
+    return f"Recorded tool results\n\n{observations}\n\n{reason}" if observations else reason
+
+
 _TERMINAL_TASK_STATUSES = frozenset({"completed", "failed", "cancelled"})
 
 
@@ -345,6 +430,42 @@ def _permission_denied_observation(tool_name: str | None, arguments: dict[str, A
     return None
 
 
+_OWNER_TURN_CACHE_MAX = 64
+
+
+def _is_phone_submission(task_id: str) -> bool:
+    """Read-only check for the phone's submission record: never creates companion.db, runs no DDL and
+    takes no write lock (a phone-store writer holding it doesn't block this read)."""
+    import sqlite3
+
+    from ..mobile import store
+
+    path = store.data_dir() / "mobile" / "companion.db"
+    if not path.is_file():
+        return False
+    conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2)
+    try:
+        return store.get(conn, "submission", task_id) is not None
+    finally:
+        conn.close()
+
+
+async def model_inputs_changed_reasons(task_id: str) -> tuple[str, str]:
+    """(error, result) for MODEL_INPUTS_CHANGED, each naming the action on the surface that shows it.
+    ``task.error`` is read only by the desktop (api/tasks: the HUD task card and chat), so it names the
+    desktop's New task. ``task.result`` is the reply text in the task's chat; for a phone submission
+    (mobile/service.submit journals one per task) that chat is the phone's, whose action is a new chat."""
+    desktop = f"{MODEL_INPUTS_CHANGED} Click New task and ask again."
+    try:
+        phone = await asyncio.to_thread(_is_phone_submission, task_id)
+    except Exception:
+        log.warning("task %s: phone-submission lookup failed; using the desktop wording", task_id, exc_info=True)
+        phone = False
+    if phone:
+        return desktop, f"{MODEL_INPUTS_CHANGED} Start a new chat and ask again."
+    return desktop, desktop
+
+
 class AgentRuntime:
     def __init__(self) -> None:
         self._tasks: dict[str, asyncio.Task] = {}
@@ -352,6 +473,44 @@ class AgentRuntime:
         self._last_heartbeat: dict[str, datetime] = {}
         self._cancel = set()
         self._front_tasks: dict[str, asyncio.Task] = {}
+        self._owner_turns: OrderedDict[str, Any] = OrderedDict()
+        self._continuation_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._turn_jobs: dict[str, set[asyncio.Task]] = {}
+
+    def _spawn_turn_job(self, task_id: str, coroutine: Any) -> asyncio.Task:
+        job = asyncio.create_task(coroutine)
+        jobs = self._turn_jobs.setdefault(task_id, set())
+        jobs.add(job)
+
+        def finished(done: asyncio.Task) -> None:
+            jobs.discard(done)
+            if not jobs and self._turn_jobs.get(task_id) is jobs:
+                self._turn_jobs.pop(task_id, None)
+
+        job.add_done_callback(finished)
+        return job
+
+    async def _stop_previous_turn(self, task_id: str) -> None:
+        jobs = set(self._turn_jobs.pop(task_id, set()))
+        runner = self._tasks.get(task_id)
+        front = self._front_tasks.pop(task_id, None)
+        jobs.update(job for job in (runner, front) if job is not None)
+        for job in jobs:
+            if not job.done():
+                job.cancel()
+        if jobs:
+            await asyncio.gather(*jobs, return_exceptions=True)
+        clear_worker_progress_for_task(task_id)
+        clear_stream_speak_state(f"task:{task_id}")
+
+    def _remember_owner_turn(self, task_id: str, turn: Any) -> None:
+        self._owner_turns.pop(task_id, None)
+        self._owner_turns[task_id] = turn
+        while len(self._owner_turns) > _OWNER_TURN_CACHE_MAX:
+            self._owner_turns.popitem(last=False)
+
+    def _forget_owner_turn(self, task_id: str) -> None:
+        self._owner_turns.pop(task_id, None)
 
     async def _heartbeat_loop(self, task_id: str) -> None:
         try:
@@ -371,10 +530,13 @@ class AgentRuntime:
         self._heartbeat_tasks[task_id] = heartbeat
 
         def finish(_finished: asyncio.Task) -> None:
+            if self._tasks.get(task_id) is not _finished:
+                return
             current = self._heartbeat_tasks.pop(task_id, None)
             if current:
                 current.cancel()
             self._last_heartbeat[task_id] = utcnow()
+            self._forget_owner_turn(task_id)
 
         runner.add_done_callback(finish)
         return runner
@@ -415,7 +577,13 @@ class AgentRuntime:
         mode = execution_mode or settings.execution_mode or "balanced"
         from .request_routing import evaluate_request_route
 
-        route = await evaluate_request_route(prompt, route_request(prompt))
+        turn = await evaluate_request_route(
+            prompt,
+            route_request(prompt),
+            settings=settings,
+            decision_tier=str(getattr(settings.decision, "tier", "") or "local"),
+        )
+        route = turn.route
         task_class = route.task_class
         from ..security.security_agents import (
             assert_mode_entitled,
@@ -448,6 +616,7 @@ class AgentRuntime:
         )
         if role == "purple-team":
             init_purple(task.id)
+        self._remember_owner_turn(task.id, turn)
         async with SessionLocal() as session:
             session.add(task)
             await session.commit()
@@ -465,11 +634,18 @@ class AgentRuntime:
         return task
 
     async def continue_task(self, task_id: str, prompt: str | None = None) -> Task:
+        lock = self._continuation_locks.setdefault(task_id, asyncio.Lock())
+        async with lock:
+            return await self._continue_task_locked(task_id, prompt)
+
+    async def _continue_task_locked(self, task_id: str, prompt: str | None) -> Task:
         if kill_switch_active():
             raise KillSwitchActive(
                 "Emergency stop is active (data/STOP_JARVIS). "
                 "New tasks are blocked until POST /api/self-dev/resume."
             )
+        await self._stop_previous_turn(task_id)
+        self._cancel.discard(task_id)
         async with SessionLocal() as session:
             task = await session.get(Task, task_id)
             if not task:
@@ -489,9 +665,15 @@ class AgentRuntime:
                     history.append(ChatMessage(role="user", content=prompt.strip()))
                 task.conversation_json = serialize_messages(history)
             task.status = "queued"
+            task.stage = "understand"
+            task.result = ""
+            task.error = ""
+            task.finished_at = None
             task.waiting_for_confirmation = False
             task.updated_at = utcnow()
+            session.add(TaskEvent(task_id=task_id, kind="owner_turn_started", title="New owner turn", detail="", stage="understand"))
             await session.commit()
+        await BUS.publish(task_id, "owner_turn_started", "New owner turn", stage="understand", persist=False)
         self._start_runner(task_id, self._run(task_id, continue_existing=True, extra_prompt=prompt))
         return task
 
@@ -636,11 +818,36 @@ class AgentRuntime:
         self._start_runner(task_id, self._run(task_id, continue_existing=True, pending_tool=payload))
         return task
 
+    async def cancel_running_for_owner_unload(self, reason: str, *, wait_seconds: float = 10.0) -> list[str]:
+        """Owner pressed Unload model: cancel every running task visibly, then wait for its runner to end.
+
+        Each task is marked ``cancelled`` (the task list and its event stream show ``reason``), so the
+        pipeline ends in front of the owner and its engine lease is released before the models are.
+        """
+        running = {task_id: runner for task_id, runner in self._tasks.items() if not runner.done()}
+        for task_id in running:
+            self.cancel(task_id)
+            async with SessionLocal() as session:
+                task = await session.get(Task, task_id)
+                if task is not None and task.status not in _TERMINAL_TASK_STATUSES:
+                    task.status = "cancelled"
+                    task.stage = "cancelled"
+                    task.waiting_for_confirmation = False
+                    await session.commit()
+            try:
+                await BUS.publish(task_id, "cancelled", reason)
+            except Exception:  # the task is already marked cancelled; a missed event never blocks the unload
+                log.warning("Could not publish the unload cancellation for %s", task_id, exc_info=True)
+        if running:
+            await asyncio.wait(list(running.values()), timeout=wait_seconds)
+        return list(running)
+
     def cancel(self, task_id: str) -> None:
         self._cancel.add(task_id)
         running = self._tasks.get(task_id)
         if running:
             running.cancel()
+        self._forget_owner_turn(task_id)
 
     async def _await_managed_front(self, task_id: str) -> None:
         front = self._front_tasks.pop(task_id, None)
@@ -678,6 +885,19 @@ class AgentRuntime:
                 return
             for key, value in fields.items():
                 setattr(task, key, value)
+            from ..db.models import TaskPromptStep
+            remaining = list((await session.scalars(select(TaskPromptStep).where(
+                TaskPromptStep.task_id == task_id, TaskPromptStep.status != "completed"
+            ).order_by(TaskPromptStep.ordinal))).all())
+            if incoming_status == "completed" and len(remaining) > 1:
+                raise RuntimeError("Cannot complete task before all stored prompts run")
+            if incoming_status == "completed" and remaining and remaining[0].status != "running":
+                raise RuntimeError("Cannot complete a task prompt that has not started")
+            if remaining:
+                current = remaining[0]
+                current.status = str(incoming_status)
+                current.result = str(fields.get("result") or fields.get("error") or "")
+                current.updated_at = utcnow()
             task.updated_at = utcnow()
             if not task.started_at and fields.get("status") == "running":
                 task.started_at = utcnow()
@@ -690,6 +910,8 @@ class AgentRuntime:
                     task.duration_seconds = (finished - started).total_seconds()
             await session.commit()
             if terminal_status in {"completed", "failed", "cancelled"}:
+                from ..reverse_engineering.runtime import SERVICE as investigations
+                await investigations.release_task(task_id, cancelled=terminal_status != "completed")
                 from ..automation.breaker import on_task_terminal
                 from .intake import on_task_terminal as advance_intake_chain
 
@@ -738,7 +960,7 @@ class AgentRuntime:
             ):
                 if not contract_satisfied(working, prompt, working.task_class):
                     block = contract_completion_blocked_message(working, prompt, working.task_class)
-                    messages.append(ChatMessage(role="user", content=block))
+                    messages.append(internal_user_message(block))
                     await self._update(
                         task_id,
                         status="running",
@@ -758,7 +980,7 @@ class AgentRuntime:
             ):
                 if not cyber_execution_satisfied(working):
                     block = cyber_completion_blocked_message(working)
-                    messages.append(ChatMessage(role="user", content=block))
+                    messages.append(internal_user_message(block))
                     await self._update(
                         task_id,
                         status="running",
@@ -778,6 +1000,40 @@ class AgentRuntime:
                         stage="act",
                     )
                     return False
+        from ..memory.owner_facts import is_memory_store_request
+        from ..reverse_engineering.skill import requested as reverse_requested
+
+        if working is not None and is_memory_store_request(prompt) and not working.memory_stored:
+            block = (
+                "This task asked to remember a fact, but nothing was stored in memory. "
+                "Write the fact with the memory tools, then complete. Do not report success yet."
+            )
+            messages.append(internal_user_message(block))
+            await self._update(
+                task_id,
+                status="running",
+                stage="act",
+                result=block,
+                verification="",
+                current_action="Memory store required",
+                conversation_json=serialize_messages(messages),
+                compact_memory=working.dumps(),
+                **(metrics.as_fields() if metrics else {}),
+            )
+            await BUS.publish(task_id, "progress", "Remembered fact was not stored", block[:1500], stage="act")
+            return False
+        if reverse_requested(prompt) or (working and working.task_class == "reverse engineering"):
+            from ..reverse_engineering.store import list_rows, directory
+            reports = [row for row in list_rows(task_id)
+                       if row["status"] in {"reported", "partial", "closed"}
+                       and (directory(row["id"]) / "report.json").is_file()]
+            if not reports:
+                block = "Reverse engineering requires a saved investigation report. Use reverse_engineer to prepare the supplied target, collect evidence, and report findings or explicit unknowns before completing."
+                messages.append(internal_user_message(block))
+                await self._update(task_id, status="running", stage="act", result=block,
+                                   verification="", current_action="Investigation report required",
+                                   conversation_json=serialize_messages(messages))
+                return False
         await self._await_managed_front(task_id)
         fields = {
             "status": "completed",
@@ -810,8 +1066,9 @@ class AgentRuntime:
         *,
         current_action: str = "Failed",
         stage: str = "failed",
+        spoken: str | None = None,
     ) -> None:
-        spoken = plain_failure(error)
+        spoken = spoken or plain_failure(error)
         await self._await_managed_front(task_id)
         fields: dict[str, Any] = {
             "status": "failed",
@@ -923,6 +1180,8 @@ class AgentRuntime:
             source=source,
             stream_key=stream_key,
             user_prompt=prompt,
+            lane="front",
+            model=getattr(front, "model", "") or "",
         )
         audio_ms = max(0.0, (time.perf_counter() - turn_started) * 1000)
         if early_id:
@@ -941,11 +1200,13 @@ class AgentRuntime:
             source=source,
             speak=True,
             user_prompt=prompt,
+            lane="front",
+            model=getattr(front, "model", "") or "",
         )
         if delivery.get("tts_id"):
             # Advance the stream cursor so the final merged reply cannot re-speak
             # this front prefix (publish_owner_text does not do it itself).
-            mark_stream_spoken(stream_key, len(front.text or ""))
+            mark_stream_spoken(stream_key, len(front.text or ""), prefix=front.text or "")
             await BUS.publish(task_id, "chat_tts", "Speak reply", front.text, stage="chat")
             note_front_audio(None, audio_ms)
             front.first_audio_ms = audio_ms
@@ -988,17 +1249,20 @@ class AgentRuntime:
         history: list[ChatMessage] | None = None,
     ) -> None:
         """Fast first reply/TTS while a managed worker continues (does not block the loop)."""
+        watch = open_worker_sentence_watch(task_id)
         try:
             await self._publish_front_events(task_id, "front_response_started", "Front response started")
+            turn = self._owner_turns.get(task_id)
             front = await generate_front_reply(
                 prompt,
                 history=history,
                 settings=settings,
+                turn_decision=turn,
                 turn_started=turn_started,
             )
             if front.action == "silent_skip" or not front.text:
                 await self._publish_front_events(task_id, "front_response_skipped", "Front response skipped")
-                heuristic = classify_front_action(prompt)
+                heuristic = classify_front_action(prompt, decision=turn)
                 _action, ack_text, _rejected = enforce_front_safety(
                     heuristic,
                     fallback_text_for_action(heuristic),
@@ -1007,6 +1271,9 @@ class AgentRuntime:
                 )
                 if not ack_text:
                     ack_text = task_acknowledgement(prompt)
+                held = heuristic if ack_is_held(heuristic) else "ack_continue"
+                if not await wait_for_late_ack(held, turn_started=turn_started, worker_ready=watch):
+                    return
                 await BUS.publish(
                     task_id,
                     "chat_tts",
@@ -1040,6 +1307,12 @@ class AgentRuntime:
             )
             stream_key = f"task:{task_id}:front"
             clear_stream_speak_state(stream_key)
+            if ack_is_held(front.action) and not await wait_for_late_ack(
+                front.action,
+                turn_started=turn_started,
+                worker_ready=watch,
+            ):
+                return
             await self._speak_front_reply(
                 task_id,
                 front,
@@ -1059,6 +1332,8 @@ class AgentRuntime:
         except Exception:
             # BUS chat_tts alone does not enqueue speech — publish_owner_text does.
             ack_text = task_acknowledgement(prompt)
+            if not await wait_for_late_ack("ack_continue", turn_started=turn_started, worker_ready=watch):
+                return
             await BUS.publish(
                 task_id,
                 "chat_tts",
@@ -1075,6 +1350,8 @@ class AgentRuntime:
                 )
             except Exception:
                 log.debug("Managed front fallback ack failed for %s", task_id, exc_info=True)
+        finally:
+            close_worker_sentence_watch(task_id)
 
     async def _run_conversation(
         self,
@@ -1099,7 +1376,11 @@ class AgentRuntime:
             for message in (history or [])
             if message.role in {"user", "assistant"} and (message.content or "").strip()
         ]
-        user_text = (extra_prompt or "").strip() or prompt
+        user_text = (extra_prompt or "").strip() or next(
+            (message.content for message in reversed(prior) if message.role == "user"),
+            prompt.rsplit("\n\nFollow-up: ", 1)[-1],
+        )
+        prompt = user_text  # Speech and delivery metadata belong to this turn too.
         from ..agent.turn_working_set import (
             MAX_RECENT_CHARS,
             MAX_RECENT_TURNS,
@@ -1135,7 +1416,7 @@ class AgentRuntime:
         route_kind = resolve_route_kind(user_text, stored_route=stored_route)
 
         # Front before weather HTTP — ack/first-audible must not wait on Open-Meteo.
-        weather_task = asyncio.create_task(weather_system_message(user_text))
+        weather_task = self._spawn_turn_job(task_id, weather_system_message(user_text))
 
         # Lean prompt for fast-path only — vault/Supermemory compose happens after miss.
         # Briefing is injected after the front lane when the weather task completes.
@@ -1146,16 +1427,152 @@ class AgentRuntime:
 
         # RFC-0085 hard bypass: front reply before vault/tool/Supermemory retrieval and
         # before heavy answer-routing. Terminal fronts complete here without memory wait.
+        # When the front server is distinct, worker prep+tokens start during that reply.
+        overlap_cancel = asyncio.Event()
+        overlap_queue: asyncio.Queue = asyncio.Queue()
+        overlap_errors: list[BaseException] = []
+        overlap_task: asyncio.Task | None = None
+        retrieval_task: asyncio.Task | None = None
+        sentence_watch: QueueSentenceWatch | None = None
+        worker_speech_gate = asyncio.Event()
+
+        async def _produce_conversation_worker() -> None:
+            try:
+                briefing_local = await weather_task
+                if overlap_cancel.is_set():
+                    return
+                if retrieval_task is not None:
+                    turn_ws_local = await retrieval_task
+                else:
+                    turn_ws_local = await compose_turn_working_set(
+                        user_text,
+                        task_class=CONVERSATION_CLASS,
+                        agent_id="owner",
+                        recent_messages=prior,
+                        needs_tools=False,
+                    )
+                if overlap_cancel.is_set():
+                    return
+                recent = list(turn_ws_local.recent_turns)
+                if len(recent) > MAX_RECENT_TURNS:
+                    recent = recent[-MAX_RECENT_TURNS:]
+                system = apply_working_set_to_system(OWNER_CHAT_SYSTEM, turn_ws_local)
+                produced = [ChatMessage(role="system", content=system), *recent]
+                if briefing_local:
+                    produced.insert(1, ChatMessage(role="system", content=briefing_local))
+                last_local = recent[-1] if recent else None
+                if last_local is None or last_local.role != "user" or (last_local.content or "").strip() != user_text:
+                    produced.append(ChatMessage(role="user", content=user_text))
+                warm_local = ()
+                if MANAGER.state.loaded and MANAGER.state.profile:
+                    warm_local = (MANAGER.state.profile,)
+                produced_profile, produced, _route_decision, _switched = await prepare_answer_route(
+                    task_id,
+                    user_message=user_text,
+                    working=working,
+                    settings=settings,
+                    profile_name=profile.name,
+                    history=recent,
+                    messages=produced,
+                    tools_available=True,
+                    vision_requested=task_needs_vision(
+                        working.task_class, user_text, settings.inference.vision_mode or "lazy"
+                    ),
+                    new_user_turn=True,
+                    warm_models=warm_local,
+                )
+                if overlap_cancel.is_set():
+                    return
+                if not MANAGER.provider or not MANAGER.state.loaded:
+                    await MANAGER.load(settings, produced_profile)
+                if overlap_cancel.is_set():
+                    return
+                from ..persona.inference_context import ensure_context_for_messages as _ensure_ctx
+
+                await _ensure_ctx(
+                    produced,
+                    settings=settings,
+                    profile_name=produced_profile,
+                    task_id=task_id,
+                )
+                if overlap_cancel.is_set():
+                    return
+                active = resolve_profile(MANAGER.state.profile or produced_profile)
+                async for delta in MANAGER.chat_stream(
+                    produced,
+                    temperature=active.temperature,
+                    top_p=active.top_p,
+                    top_k=active.top_k,
+                    max_tokens=owner_chat_max_tokens(active),
+                    thinking=False,
+                ):
+                    if overlap_cancel.is_set():
+                        break
+                    await overlap_queue.put(delta)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                overlap_errors.append(exc)
+            finally:
+                await overlap_queue.put(None)
+
+        from ..memory.obsidian_vault import vault_ask_requires_working_set as _vault_required
+
+        turn = self._owner_turns.get(task_id)
+        if should_prefetch_turn_retrieval(
+            user_text,
+            vault_required=_vault_required(user_text),
+            action=str(getattr(turn, "front_action", "") or ""),
+            decision=turn,
+        ):
+
+            async def _prefetch_conversation_ws():
+                return await compose_turn_working_set(
+                    user_text,
+                    task_class=CONVERSATION_CLASS,
+                    agent_id="owner",
+                    recent_messages=prior,
+                    needs_tools=False,
+                )
+
+            retrieval_task = self._spawn_turn_job(task_id, _prefetch_conversation_ws())
+
+        if front_worker_should_overlap(
+            settings,
+            user_text,
+            strategy="direct",
+            action=str(getattr(turn, "front_action", "") or ""),
+            decision=turn,
+        ):
+            overlap_task = self._spawn_turn_job(task_id, _produce_conversation_worker())
+            sentence_watch = QueueSentenceWatch(overlap_queue)
+            sentence_watch.start()
+
         prefetched_front = await generate_front_reply(
             user_text,
             history=prior,
             settings=settings,
+            turn_decision=turn,
             turn_started=turn_started,
         )
         stream_key = f"task:{task_id}"
         clear_stream_speak_state(stream_key)
         front_spoken_early = False
-        if prefetched_front.text and prefetched_front.action != "silent_skip":
+        ack_suppressed = False
+        show_front_ack = True
+        if (
+            prefetched_front.text
+            and prefetched_front.action != "silent_skip"
+            and ack_is_held(prefetched_front.action)
+        ):
+            ready = sentence_watch.ready if sentence_watch is not None else asyncio.Event()
+            show_front_ack = await wait_for_late_ack(
+                prefetched_front.action,
+                turn_started=turn_started,
+                worker_ready=ready,
+            )
+            ack_suppressed = not show_front_ack
+        if prefetched_front.text and prefetched_front.action != "silent_skip" and show_front_ack:
             await self._publish_front_events(task_id, "front_response_started", "Front response started")
             await self._publish_front_events(
                 task_id,
@@ -1188,9 +1605,22 @@ class AgentRuntime:
         )
         if terminal.admitted:
             note_fastpath_decision(terminal, task_id=task_id)
+            overlap_cancel.set()
             weather_task.cancel()
+            if sentence_watch is not None:
+                sentence_watch.stop()
+            if retrieval_task is not None:
+                retrieval_task.cancel()
+            if overlap_task is not None:
+                overlap_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await weather_task
+            if retrieval_task is not None:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await retrieval_task
+            if overlap_task is not None:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await overlap_task
             await BUS.publish(
                 task_id,
                 "fastpath",
@@ -1242,6 +1672,18 @@ class AgentRuntime:
         lookup = admit_lookup_fastpath(user_text, route_kind=route_kind, briefing=briefing)
         if lookup.admitted:
             note_fastpath_decision(lookup, task_id=task_id)
+            overlap_cancel.set()
+            if sentence_watch is not None:
+                sentence_watch.stop()
+            if retrieval_task is not None:
+                retrieval_task.cancel()
+            if overlap_task is not None:
+                overlap_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await overlap_task
+            if retrieval_task is not None:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await retrieval_task
             await BUS.publish(
                 task_id,
                 "fastpath",
@@ -1275,23 +1717,30 @@ class AgentRuntime:
         )
 
         # Fast-path miss: retrieve vault/tools/Supermemory only now (does not delay first reply).
-        turn_ws = await compose_turn_working_set(
-            user_text,
-            task_class=CONVERSATION_CLASS,
-            agent_id="owner",
-            recent_messages=prior,
-            needs_tools=False,
-        )
-        prior = list(turn_ws.recent_turns)
-        if len(prior) > MAX_RECENT_TURNS:
-            prior = prior[-MAX_RECENT_TURNS:]
-        system = apply_working_set_to_system(OWNER_CHAT_SYSTEM, turn_ws)
-        messages = [ChatMessage(role="system", content=system), *prior]
-        if briefing:
-            messages.insert(1, ChatMessage(role="system", content=briefing))
-        last = prior[-1] if prior else None
-        if last is None or last.role != "user" or (last.content or "").strip() != user_text:
-            messages.append(ChatMessage(role="user", content=user_text))
+        # Overlap already started that retrieval beside the front reply.
+        if overlap_task is None:
+            if retrieval_task is not None:
+                turn_ws = await retrieval_task
+            else:
+                turn_ws = await compose_turn_working_set(
+                    user_text,
+                    task_class=CONVERSATION_CLASS,
+                    agent_id="owner",
+                    recent_messages=prior,
+                    needs_tools=False,
+                )
+            prior = list(turn_ws.recent_turns)
+            if len(prior) > MAX_RECENT_TURNS:
+                prior = prior[-MAX_RECENT_TURNS:]
+            system = apply_working_set_to_system(OWNER_CHAT_SYSTEM, turn_ws)
+            messages = [ChatMessage(role="system", content=system), *prior]
+            if briefing:
+                messages.insert(1, ChatMessage(role="system", content=briefing))
+            last = prior[-1] if prior else None
+            if last is None or last.role != "user" or (last.content or "").strip() != user_text:
+                messages.append(ChatMessage(role="user", content=user_text))
+        else:
+            messages = lean_messages
         # Fail closed: a terminal front that could not be admitted must not
         # suppress the worker (empty/unsafe text would otherwise soft-complete).
         if (
@@ -1306,7 +1755,7 @@ class AgentRuntime:
         # RFC-0127: start the 60s progress watchdog before heavy answer routing /
         # model load so slow prepare_answer_route (e.g. hotswap after hard-bypass
         # miss) cannot leave the owner silent past the first progress deadline.
-        progress_watch = asyncio.create_task(
+        progress_watch = self._spawn_turn_job(task_id,
             run_worker_progress_watchdog(
                 task_id,
                 turn_started=turn_started,
@@ -1323,73 +1772,93 @@ class AgentRuntime:
         spoken_parts: list[str] = []
 
         try:
-            warm = ()
-            if MANAGER.state.loaded and MANAGER.state.profile:
-                warm = (MANAGER.state.profile,)
-            profile_name, messages, _route_decision, _switched = await prepare_answer_route(
-                task_id,
-                user_message=user_text,
-                working=working,
-                settings=settings,
-                profile_name=profile.name,
-                history=prior,
-                messages=messages,
-                tools_available=True,
-                vision_requested=task_needs_vision(working.task_class, user_text, settings.inference.vision_mode or "lazy"),
-                new_user_turn=True,
-                warm_models=warm,
-            )
-            profile = resolve_profile(profile_name)
-            await self._update(task_id, compact_memory=working.dumps(), profile=profile.name)
-
-            if not MANAGER.provider or not MANAGER.state.loaded:
-                await BUS.publish(task_id, "stage", "Loading local model", stage="model")
-                await MANAGER.load(settings, profile_name)
-            model_started = time.perf_counter()
-
-            from ..persona.inference_context import ensure_context_for_messages, model_lane_event_payload
-            from ..agent.front_responder import resolve_front_model_id
-
-            async def _expand_notice(before: int, after: int) -> None:
-                # Publish the resize notice only; do not await a second front
-                # regen (blocked the worker) or re-speak after early TTS.
-                await BUS.publish(
+            if overlap_task is not None:
+                # Producer already retrieved, loaded, and is streaming tokens.
+                messages = lean_messages
+            else:
+                warm = ()
+                if MANAGER.state.loaded and MANAGER.state.profile:
+                    warm = (MANAGER.state.profile,)
+                profile_name, messages, _route_decision, _switched = await prepare_answer_route(
                     task_id,
-                    "model_lane",
-                    "Context resize",
-                    model_lane_event_payload(
-                        lane="system",
-                        model=resolve_front_model_id(settings),
-                        text=f"Expanding context {before} → {after}",
-                    ),
-                    stage="model",
-                    persist=False,
+                    user_message=user_text,
+                    working=working,
+                    settings=settings,
+                    profile_name=profile.name,
+                    history=prior,
+                    messages=messages,
+                    tools_available=True,
+                    vision_requested=task_needs_vision(working.task_class, user_text, settings.inference.vision_mode or "lazy"),
+                    new_user_turn=True,
+                    warm_models=warm,
                 )
-                if stream_speak_offset(stream_key) > 0:
-                    return
+                profile = resolve_profile(profile_name)
+                await self._update(task_id, compact_memory=working.dumps(), profile=profile.name)
 
-                async def _on_spoken(text: str) -> None:
+                if not MANAGER.provider or not MANAGER.state.loaded:
+                    await BUS.publish(task_id, "stage", "Loading local model", stage="model")
+                    await MANAGER.load(settings, profile_name)
+                model_started = time.perf_counter()
+
+                from ..persona.inference_context import ensure_context_for_messages, model_lane_event_payload
+                from ..agent.front_responder import resolve_front_model_id
+
+                async def _expand_notice(before: int, after: int) -> None:
+                    # Publish the resize notice only; do not await a second front
+                    # regen (blocked the worker) or re-speak after early TTS.
+                    await BUS.publish(
+                        task_id,
+                        "model_lane",
+                        "Context resize",
+                        model_lane_event_payload(
+                            lane="system",
+                            model=resolve_front_model_id(settings),
+                            text=f"Expanding context {before} → {after}",
+                        ),
+                        stage="model",
+                        persist=False,
+                    )
                     if stream_speak_offset(stream_key) > 0:
                         return
-                    await publish_owner_text(
-                        text,
-                        source="task_chat",
-                        speak=True,
-                        user_prompt=prompt,
-                    )
 
-                spawn_context_expand_keep_busy(on_spoken=_on_spoken)
+                    async def _on_spoken(text: str) -> None:
+                        if stream_speak_offset(stream_key) > 0:
+                            return
+                        await publish_owner_text(
+                            text,
+                            source="task_chat",
+                            speak=True,
+                            user_prompt=prompt,
+                        )
 
-            await ensure_context_for_messages(
-                messages,
-                settings=settings,
-                profile_name=profile.name,
-                on_expanding=_expand_notice,
-                task_id=task_id,
-            )
-            profile = resolve_profile(MANAGER.state.profile or profile.name)
+                    spawn_context_expand_keep_busy(on_spoken=_on_spoken)
+
+                await ensure_context_for_messages(
+                    messages,
+                    settings=settings,
+                    profile_name=profile.name,
+                    on_expanding=_expand_notice,
+                    task_id=task_id,
+                )
+                profile = resolve_profile(MANAGER.state.profile or profile.name)
 
             async def worker_stream():
+                if overlap_task is not None:
+                    if sentence_watch is not None:
+                        for item in await sentence_watch.finish():
+                            if item is None:
+                                if overlap_errors:
+                                    raise overlap_errors[0]
+                                return
+                            yield item
+                    while True:
+                        item = await overlap_queue.get()
+                        if item is None:
+                            break
+                        yield item
+                    if overlap_errors:
+                        raise overlap_errors[0]
+                    return
                 async for delta in MANAGER.chat_stream(
                     messages,
                     temperature=profile.temperature,
@@ -1400,23 +1869,43 @@ class AgentRuntime:
                 ):
                     yield delta
 
+            if front_spoken_early or ack_suppressed or not (prefetched_front.text or "").strip():
+                worker_speech_gate.set()
+
             async def on_delta(lane: str, delta: str) -> None:
                 nonlocal first_response_ms
                 if not delta:
                     return
+                if lane == "worker" and not worker_speech_gate.is_set():
+                    await worker_speech_gate.wait()
                 if lane == "worker":
                     mark_worker_useful_owner_text(task_id)
-                spoken_parts.append(delta)
+                    spoken_parts.append(delta)
+                    if first_sentence_ready("".join(spoken_parts)):
+                        note_worker_first_sentence(task_id)
+                else:
+                    spoken_parts.append(delta)
                 elapsed = max(0.0, (time.perf_counter() - (turn_started or model_started)) * 1000)
                 if not first_response_ms:
                     first_response_ms = elapsed
                     await self._update(task_id, first_response_ms=round(first_response_ms, 1))
                 accumulated = "".join(spoken_parts)
+                from ..persona.inference_context import model_lane_event_payload
+                from ..agent.front_responder import resolve_front_model_id
+
+                lane_model = resolve_front_model_id(settings) if lane == "front" else str(
+                    getattr(MANAGER.provider, "model", "") or profile.name
+                )
+                # A visible front line is already on screen. Worker tokens are
+                # consolidated after the stream so a paraphrase is not appended live.
+                publish_worker_live = lane != "worker" or ack_suppressed
                 early_id = maybe_enqueue_streaming_social_tts(
                     accumulated,
                     source="task_chat",
                     stream_key=stream_key,
                     user_prompt=prompt,
+                    lane=speech_lane_for_model(lane, lane_model),
+                    model=lane_model,
                 )
                 if early_id:
                     await BUS.publish(
@@ -1427,20 +1916,15 @@ class AgentRuntime:
                         stage="chat",
                     )
                     note_front_audio(None, elapsed)
-                from ..persona.inference_context import model_lane_event_payload
-                from ..agent.front_responder import resolve_front_model_id
-
-                lane_model = resolve_front_model_id(settings) if lane == "front" else str(
-                    getattr(MANAGER.provider, "model", "") or profile.name
-                )
-                await BUS.publish(
-                    task_id,
-                    "assistant_delta",
-                    "Reply",
-                    delta,
-                    stage="chat",
-                    persist=False,
-                )
+                if publish_worker_live:
+                    await BUS.publish(
+                        task_id,
+                        "assistant_delta",
+                        "Reply",
+                        delta,
+                        stage="chat",
+                        persist=False,
+                    )
                 await BUS.publish(
                     task_id,
                     "model_lane",
@@ -1454,15 +1938,18 @@ class AgentRuntime:
                 user_text,
                 history=prior,
                 settings=settings,
+                turn_decision=turn,
                 turn_started=turn_started or model_started,
                 worker_stream=worker_stream,
                 on_delta=on_delta,
                 prefetched_front=prefetched_front if prefetched_front.text else None,
+                suppress_front=ack_suppressed,
             ):
                 kind = event.get("type")
                 if kind == "front_response_started":
                     await self._publish_front_events(task_id, "front_response_started", "Front response started")
                 elif kind == "front_response_skipped":
+                    worker_speech_gate.set()
                     await self._publish_front_events(task_id, "front_response_skipped", "Front response skipped")
                 elif kind == "front_response_completed":
                     front = event.get("reply")
@@ -1491,7 +1978,9 @@ class AgentRuntime:
                                 stream_key=stream_key,
                                 turn_started=turn_started or model_started,
                             )
+                    worker_speech_gate.set()
                 elif kind == "worker_response_started":
+                    worker_speech_gate.set()
                     worker_started = True
                     await self._publish_front_events(task_id, "worker_response_started", "Worker response started")
                 elif kind == "worker_response_completed":
@@ -1500,6 +1989,9 @@ class AgentRuntime:
                     done = event
         except Exception as exc:
             clear_stream_speak_state(stream_key)
+            from ..tts.persona_speech import announce_stream_stall
+
+            await announce_stream_stall(exc, source="task_chat")
             err = str(exc)
             await self._update(
                 task_id,
@@ -1552,12 +2044,28 @@ class AgentRuntime:
             )
             await BUS.publish(task_id, "failed", "Conversation failed", err, stage="failed")
             return
+        if not ack_suppressed:
+            front_line = (front_text or "").strip()
+            update = live_text_update(front_line, content) if front_line else None
+            if update:
+                mode, payload = update
+                await BUS.publish(
+                    task_id,
+                    "replace_previous_text" if mode == "replace" else "assistant_delta",
+                    "Reply",
+                    payload,
+                    stage="chat",
+                    persist=False,
+                )
         await publish_owner_text(
             content,
             source="task_chat",
             speak=True,
             user_prompt=prompt,
             tts_char_offset=stream_speak_offset(stream_key),
+            spoken_prefix=stream_spoken_prefix(stream_key),
+            lane="worker",
+            model=str(getattr(MANAGER.provider, "model", "") or ""),
         )
         if not should_skip_background_verify(route_kind):
             from .background_verify import schedule_background_verification
@@ -1666,6 +2174,9 @@ class AgentRuntime:
                     persist=False,
                 )
         except Exception as exc:
+            from ..tts.persona_speech import announce_stream_stall
+
+            await announce_stream_stall(exc, source="task_chat")
             err = str(exc)
             await self._update(
                 task_id,
@@ -1700,6 +2211,9 @@ class AgentRuntime:
             speak=True,
             user_prompt=prompt,
             tts_char_offset=stream_speak_offset(stream_key),
+            spoken_prefix=stream_spoken_prefix(stream_key),
+            lane="worker",
+            model=str(getattr(MANAGER.provider, "model", "") or ""),
         )
         await BUS.publish(
             task_id,
@@ -1799,7 +2313,9 @@ class AgentRuntime:
             arguments["content"] = content
         await self._update(task_id, stage="act", current_action=f"{action} {path}", current_tool="filesystem")
         await BUS.publish(task_id, "stage", "Acting", stage="act")
-        await speak_progress(task_id, "filesystem", arguments)
+        # Do not await TTS before the write — Kokoro/persona resolve can starve the
+        # event loop and leave the filesystem step wedged under companion load.
+        asyncio.create_task(speak_progress(task_id, "filesystem", arguments))
         observation, _ = await self._execute_tool_ex(
             task_id,
             "filesystem",
@@ -1870,6 +2386,24 @@ class AgentRuntime:
                 working.purple_locked = purple.locked
         gate_text = (extra_prompt or prompt).strip()
         active_prompt = gate_text or prompt
+        from ..engine_mode import model_enabled, reflex_only_reply
+        if not model_enabled(settings):
+            history = list(existing)
+            engine_prompt = extra_prompt or next((message.content for message in reversed(history) if message.role == "user"), active_prompt)
+            reply, source = await reflex_only_reply(engine_prompt, settings)
+            if not any(message.role == "user" for message in history) or (
+                extra_prompt and (history[-1].role != "user" or history[-1].content != extra_prompt)
+            ):
+                history.append(ChatMessage(role="user", content=engine_prompt))
+            history.append(ChatMessage(role="assistant", content=reply))
+            await publish_owner_text(reply, source="task_chat", user_prompt=engine_prompt, lane="front")
+            await self._update(task_id, status="completed", stage="completed", result=reply, error="",
+                               finished_at=utcnow(), current_action="JEV/Laya decision",
+                               conversation_json=serialize_messages(history))
+            await BUS.publish(task_id, "completed", "JEV/Laya decision", reply + f"\nDecision source: {source}", stage="completed")
+            return
+        if not await self._ensure_owner_memory(task_id, active_prompt, working):
+            return
         if gate_text and not continue_existing:
             ingress_gate = await run_ingress_gate(
                 user_text=gate_text,
@@ -1927,10 +2461,28 @@ class AgentRuntime:
             if spill:
                 active_prompt = f"{gate_text[:1200]}\n\n{spill}"
         metrics = LiveTaskMetrics()
-        from .request_routing import evaluate_request_route
+        from .request_routing import evaluate_request_route as _evaluate_follow
 
-        follow_route = await evaluate_request_route(extra_prompt, route_request(extra_prompt)) if extra_prompt else None
-        if (working.task_class == CONVERSATION_CLASS or (follow_route and follow_route.kind != "managed_task")) and not pending_tool:
+        follow_turn = (
+            await _evaluate_follow(
+                extra_prompt,
+                route_request(extra_prompt),
+                settings=settings,
+                decision_tier=str(getattr(settings.decision, "tier", "") or "local"),
+            )
+            if extra_prompt
+            else None
+        )
+        follow_route = follow_turn.route if follow_turn is not None else None
+        from .task_workflow import is_large_request, load_workflow
+        stored_workflow = await load_workflow(task_id)
+        needs_workflow = stored_workflow is not None or (
+            working.task_class != CONVERSATION_CLASS and is_large_request(
+                prompt, size_class=working.ingress_size_class, complexity=working.ingress_complexity_hint)
+        )
+        if follow_turn is not None:
+            self._remember_owner_turn(task_id, follow_turn)
+        if stored_workflow is None and (working.task_class == CONVERSATION_CLASS or (follow_route and follow_route.kind != "managed_task")) and not pending_tool:
             if follow_up_stays_conversation(extra_prompt, security_role=working.security_role):
                 working.task_class = CONVERSATION_CLASS
                 await self._run_conversation(
@@ -1946,7 +2498,7 @@ class AgentRuntime:
                 )
                 return
             working.task_class = (follow_route.task_class if follow_route else classify_task(extra_prompt or prompt))
-        if not pending_tool:
+        if not pending_tool and not needs_workflow:
             app_job = simple_app_control(extra_prompt or prompt)
             if app_job:
                 await self._run_simple_app_control(
@@ -1975,8 +2527,22 @@ class AgentRuntime:
                 )
                 return
         user_turn = (extra_prompt or "").strip()
+        managed_retrieval: asyncio.Task | None = None
+        managed_retrieval_prompt = active_prompt
         if not pending_tool and (not continue_existing or user_turn):
-            progress_watch = asyncio.create_task(
+            async def _prefetch_managed_ws():
+                return await compose_turn_working_set(
+                    managed_retrieval_prompt,
+                    task_class=working.task_class,
+                    extra_capabilities=working.requested_tools,
+                    security_role=working.security_role,
+                    agent_id="owner",
+                    recent_messages=existing,
+                    needs_tools=working.ingress_needs_tools,
+                )
+
+            managed_retrieval = self._spawn_turn_job(task_id, _prefetch_managed_ws())
+            progress_watch = self._spawn_turn_job(task_id,
                 run_worker_progress_watchdog(
                     task_id,
                     turn_started=turn_started,
@@ -1985,7 +2551,7 @@ class AgentRuntime:
                 )
             )
             if settings.front_responder.enabled:
-                self._front_tasks[task_id] = asyncio.create_task(
+                self._front_tasks[task_id] = self._spawn_turn_job(task_id,
                     self._run_managed_front_lane(
                         task_id,
                         extra_prompt or prompt,
@@ -2075,7 +2641,19 @@ class AgentRuntime:
             await self._fail_task(task_id, "The language model is not loaded.", working, metrics)
             return
         target_ctx = initial_context_size(working.task_class, profile)
-        live_ctx = await MANAGER.apply_context(settings, target_ctx, allow_shrink=True)
+        from ..inference.lmstudio_context import LocalContextRestoreError
+        try:
+            live_ctx = await MANAGER.apply_context(
+                settings, target_ctx, allow_shrink=True, allow_reload=True
+            )
+        except LocalContextRestoreError as exc:
+            await self._fail_task(
+                task_id,
+                f"The language model could not be restored after a context resize: {exc}",
+                working,
+                metrics,
+            )
+            return
         if live_ctx != effective_cap:
             await BUS.publish(
                 task_id,
@@ -2118,13 +2696,55 @@ class AgentRuntime:
                 f"Working brief:\n{brief}"
             )
         if isinstance(provider, OpenAICompatProvider) and working.ingress_needs_tools is not False and working.task_class != "conversation":
-            capability = await probe_tool_capability(provider, thinking=profile.thinking)
+            capability = {"status": "untested", "detail": ""}
+            for probe_attempt in range(1, 4):
+                capability = await probe_tool_capability(
+                    provider, thinking=profile.thinking, force=(probe_attempt > 1)
+                )
+                if capability["status"] == "ready":
+                    break
+                detail = str(capability.get("detail") or "")
+                transient = any(
+                    token in detail.lower()
+                    for token in ("connection error", "timeout", "timed out", "connect", "503", "unavailable")
+                )
+                if not transient:
+                    break
+                await BUS.publish(
+                    task_id,
+                    "progress",
+                    f"Tool-call probe retry {probe_attempt}/3",
+                    detail[:500],
+                    stage="model",
+                )
+                await asyncio.sleep(0.8 * probe_attempt)
             if capability["status"] != "ready":
-                detail = capability["detail"]
-                await self._update(task_id, status="failed", stage="failed", error=detail, result=detail,
-                                   current_action="Agent tools unavailable for selected model")
-                await BUS.publish(task_id, "failed", "Model tool-call check failed", detail, stage="model")
-                return
+                detail = str(capability.get("detail") or "Tool-call probe failed")
+                transient = any(
+                    token in detail.lower()
+                    for token in ("connection error", "timeout", "timed out", "connect", "503", "unavailable")
+                )
+                if transient:
+                    # Do not fail the owner task when llama.cpp hiccups mid-probe;
+                    # the act loop will surface real tool failures if the model is down.
+                    await BUS.publish(
+                        task_id,
+                        "progress",
+                        "Tool-call probe skipped after transient model errors",
+                        detail[:800],
+                        stage="model",
+                    )
+                else:
+                    await self._update(
+                        task_id,
+                        status="failed",
+                        stage="failed",
+                        error=detail,
+                        result=detail,
+                        current_action="Agent tools unavailable for selected model",
+                    )
+                    await BUS.publish(task_id, "failed", "Model tool-call check failed", detail, stage="model")
+                    return
         await BUS.publish(
             task_id,
             "progress",
@@ -2182,6 +2802,59 @@ class AgentRuntime:
         else:
             exposed_tools.update({"request_tools", "request_capability"})
 
+        from .task_workflow import append_followup, is_large_request, load_workflow, prepare_workflow
+
+        workflow = stored_workflow
+        if workflow is not None and extra_prompt:
+            try:
+                workflow = await append_followup(workflow, extra_prompt, reviews=settings.large_task_reviews)
+            except asyncio.CancelledError:
+                await self._update(task_id, status="cancelled", stage="cancelled")
+                raise
+            except Exception as exc:
+                await self._fail_task(task_id, str(exc), working, metrics)
+                return
+        # Existing jobs from before prompt workflows keep their committed tool
+        # history. Retrofitting a new plan would replay already completed work.
+        if workflow is None and not continue_existing and is_large_request(
+            prompt, size_class=working.ingress_size_class,
+            complexity=working.ingress_complexity_hint,
+        ):
+            await self._update(task_id, stage="plan", current_action="Saving large-task plan and prompts")
+            try:
+                from ..memory.ingress_spill import store_ingress_blob
+
+                if not working.ingress_blob_id:
+                    blob = await store_ingress_blob(body=prompt, conversation_id=task_id, task_id=task_id)
+                    working.ingress_blob_id = blob.root_id or blob.id
+                brief, _ = await condense_text(prompt)
+                workflow = await prepare_workflow(
+                    task_id, prompt, brief=brief,
+                    source_ref=f"read_ingress blob_id={working.ingress_blob_id}; full original in task.prompt",
+                    reviews=settings.large_task_reviews, planner=MANAGER.chat,
+                )
+            except asyncio.CancelledError:
+                await self._update(task_id, status="cancelled", stage="cancelled")
+                raise
+            except Exception as exc:
+                await self._fail_task(task_id, str(exc), working, metrics)
+                return
+        if workflow is not None:
+            if workflow.current is None:
+                # Never replay a completed workflow on an ambiguous continuation.
+                await self._fail_task(task_id, "Stored prompt plan is complete; submit follow-up work as a new task", working, metrics)
+                return
+            await workflow.mark_running()
+            active_prompt = workflow.prompt()
+            working.plan = [f"{s.ordinal}. {s.kind}: {s.prompt[:160]}" for s in workflow.steps]
+            working.next_action = workflow.current.prompt
+            working.goal = workflow.goal[:512]
+            max_steps = min(320, policy.max_steps * len(workflow.steps))
+            best_of_n_complete = True  # The separate no-tool planner already committed its plan.
+            plan_prompt = "Execute the current stored prompt with tools, then independently verify it."
+            if not pending_tool and not (continue_existing and workflow.owns_history(existing)):
+                existing = []  # Discard prior phases, but retain interrupted current-phase effects.
+
         if existing and continue_existing:
             messages = existing
             if extra_prompt:
@@ -2215,11 +2888,13 @@ class AgentRuntime:
                                 content=message.content + "\n\n" + follow_up_grounding.prompt_block(),
                             )
                             break
-                messages.append(ChatMessage(role="user", content=CONTINUE_PROMPT + "\n\n" + extra_prompt))
+                messages.append(internal_user_message(CONTINUE_PROMPT))
+                messages.append(ChatMessage(role="user", content=extra_prompt))
             else:
-                messages.append(ChatMessage(role="user", content=CONTINUE_PROMPT))
+                messages.append(internal_user_message(CONTINUE_PROMPT))
         else:
-            system_prompt = SYSTEM_PROMPT + "\n\n" + policy_guidance(active_prompt) + _environment_block(settings)
+            guidance = policy_guidance(active_prompt)
+            system_prompt = SYSTEM_PROMPT + (("\n\n" + guidance) if guidance else "") + _environment_block(settings)
             grounding = maybe_docs_first(DocsFirstContext(user_message=active_prompt))
             if grounding and grounding.prompt_block():
                 system_prompt += "\n\n" + grounding.prompt_block()
@@ -2276,15 +2951,26 @@ class AgentRuntime:
                     stage="understand",
                 )
                 await BUS.publish(task_id, "progress", "Recalled similar earlier tasks", lessons[:1500], stage="understand")
-            turn_ws = await compose_turn_working_set(
-                active_prompt,
-                task_class=working.task_class,
-                extra_capabilities=working.requested_tools,
-                security_role=working.security_role,
-                agent_id="owner",
-                recent_messages=existing,
-                needs_tools=working.ingress_needs_tools,
-            )
+            turn_ws = None
+            if managed_retrieval is not None and active_prompt == managed_retrieval_prompt:
+                try:
+                    turn_ws = await managed_retrieval
+                except (asyncio.CancelledError, Exception):
+                    turn_ws = None
+            elif managed_retrieval is not None:
+                managed_retrieval.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await managed_retrieval
+            if turn_ws is None:
+                turn_ws = await compose_turn_working_set(
+                    active_prompt,
+                    task_class=working.task_class,
+                    extra_capabilities=working.requested_tools,
+                    security_role=working.security_role,
+                    agent_id="owner",
+                    recent_messages=existing,
+                    needs_tools=working.ingress_needs_tools,
+                )
             if working.ingress_needs_tools is False and not turn_ws.tool_schemas:
                 await BUS.publish(
                     task_id,
@@ -2294,15 +2980,18 @@ class AgentRuntime:
                     stage="understand",
                 )
             system_prompt = apply_working_set_to_system(system_prompt, turn_ws)
+            from ..reverse_engineering.skill import prompt_block as reverse_skill_block
+            system_prompt += "\n\n" + reverse_skill_block(active_prompt, working.task_class)
             audit = professional_prompt_block(active_prompt)
             if audit:
                 # Append after tool exposure so context fitting keeps this block in the tail.
                 system_prompt += "\n\n" + audit
             messages = [
                 ChatMessage(role="system", content=system_prompt),
-                ChatMessage(role="user", content=active_prompt + "\n\n" + plan_prompt),
+                ChatMessage(role="user", content=active_prompt),
+                internal_user_message(plan_prompt),
             ]
-            for skill in matched_skills:
+            for skill in ([] if workflow is not None else matched_skills):
                 if has_secret_parameters(skill):
                     continue
                 bound = bind_parameters(skill, working.goal)
@@ -2358,6 +3047,7 @@ class AgentRuntime:
                     observation, attach = await self._execute_tool_ex(task_id, name, arguments, autonomy, settings)
                     failed = "ERROR:" in observation or observation.lower().startswith("error")
                     working.note_tool(name, observation, not failed)
+                    self._note_memory_tool(working, name, arguments, not failed)
                     messages.append(ChatMessage(role="tool", name=name, tool_call_id=call_id, content=observation))
                     if attach:
                         messages.append(_image_message(attach))
@@ -2375,7 +3065,7 @@ class AgentRuntime:
                     awaiting_plan_selection = False
                     working.next_action = "independent verification"
                     await BUS.publish(task_id, "stage", "Independent verification pass", stage="verify")
-                    messages.append(ChatMessage(role="user", content=VERIFY_PROMPT))
+                    messages.append(internal_user_message(VERIFY_PROMPT))
                     await self._update(
                         task_id,
                         conversation_json=serialize_messages(messages),
@@ -2408,11 +3098,23 @@ class AgentRuntime:
             )
             tools_used = True
 
+        workflow_system = next((m for m in messages if m.role == "system"), None)
+        if workflow is not None or continue_existing:
+            # New calls after recovery get distinct durable model keys. Completed
+            # tool effects still reconcile through the existing tool runner.
+            from .durable_execution.repository import list_steps
+            previous = await list_steps(task_id)
+            model_turn_index = max([int(s.step_key.split(":")[1]) for s in previous
+                                    if re.match(r"^model:\d+:", s.step_key)] or [0])
         context_recovery_attempts = 0
+        workflow_phase_start = 0
         template_retries = 0
         work_wrap_retries = 0
         try:
             for _step in range(max_steps):
+                if workflow is not None and _step - workflow_phase_start >= policy.max_steps:
+                    await self._fail_task(task_id, f"Step limit reached for stored prompt {workflow.current.ordinal}", working, metrics)
+                    return
                 if task_id in self._cancel or kill_switch_active():
                     reason = "Stopped by emergency kill switch" if kill_switch_active() else "Cancelled"
                     await self._update(
@@ -2431,7 +3133,9 @@ class AgentRuntime:
                     compact_memory=working.dumps(),
                     execution_mode=execution_mode,
                     task_class=working.task_class,
-                    exposed_tools=_exposed_csv(working, _latest_user_text(messages, extra_prompt or prompt)),
+                    exposed_tools=_exposed_csv(
+                        working, _tool_grant_prompt(messages, extra_prompt or prompt)
+                    ),
                 )
                 think = should_enable_thinking(
                     profile,
@@ -2459,7 +3163,7 @@ class AgentRuntime:
                 )
                 needed = next_context_size(
                     int(MANAGER.state.context_size or profile.context_size),
-                    profile.context_size,
+                    effective_cap or profile_cap(profile, settings),
                     estimate_prompt_tokens(messages),
                     compacted=compacted,
                 )
@@ -2480,15 +3184,17 @@ class AgentRuntime:
                             working.task_class,
                             working.requested_tools,
                             security_role=working.security_role,
-                            prompt=_latest_user_text(messages, working.goal or active_prompt),
+                            prompt=_tool_grant_prompt(messages, working.goal or active_prompt),
                             needs_tools=working.ingress_needs_tools,
                         )
                     )
+                    grant_prompt = _tool_grant_prompt(messages, working.goal or active_prompt)
                     turn_tools = select_turn_schemas(
                         turn_tools,
                         model_family=profile.family,
-                        prompt=_latest_user_text(messages, working.goal or active_prompt),
+                        prompt=grant_prompt,
                     )
+                    turn_tools = _pin_granted_schemas(turn_tools, working, grant_prompt)
                     if working.ingress_blob_id and not force_final:
                         ingress_tool = REGISTRY.tools.get("read_ingress")
                         if ingress_tool is not None and ingress_tool.enabled:
@@ -2528,6 +3234,14 @@ class AgentRuntime:
                             "tool_rounds": tool_rounds,
                             "verifying": verifying,
                             "force_final": force_final,
+                            "messages": serialize_messages(messages),
+                            "tools": turn_tools,
+                            "model": getattr(MANAGER.provider, "model", profile.name),
+                            "thinking": think,
+                            "max_tokens": turn_max_tokens,
+                            "temperature": profile.temperature,
+                            "top_p": profile.top_p,
+                            "top_k": profile.top_k,
                         }
 
                         def _model_cost(chat: ChatResult) -> tuple[int, float, float]:
@@ -2609,7 +3323,7 @@ class AgentRuntime:
                             max_tokens=turn_max_tokens,
                             active_context=MANAGER.live_context_size(),
                         )
-                        err = context_capacity_error(budget)
+                        err = context_capacity_error(budget, server_error=str(exc))
                         await self._update(
                             task_id,
                             status="failed",
@@ -2633,7 +3347,8 @@ class AgentRuntime:
                             continue
                         if tools_used and work_wrap_retries < 1:
                             work_wrap_retries += 1
-                            wrap = "The requested work already ran on disk."
+                            log.warning("Model report failed for task %s with HTTP %s", task_id, exc.status_code)
+                            wrap = tool_results_fallback(working, "The model could not finish the final report.")
                             if await self._complete(
                                 task_id,
                                 messages,
@@ -2664,10 +3379,7 @@ class AgentRuntime:
                 except TimeoutError:
                     await self._release_lazy_vision()
                     if tools_used and verifying:
-                        content = (
-                            "The model timed out while writing the final report. "
-                            "Actions already executed are in the activity log; verify files from that log."
-                        )
+                        content = tool_results_fallback(working, "The model timed out while writing the final report.")
                         if await self._complete(task_id, messages, content, "Timed out after verification tools ran.", working, metrics):
                             return
                         continue
@@ -2695,8 +3407,10 @@ class AgentRuntime:
                 await self._update(task_id, **metrics.as_fields())
                 if (result.content or "").strip():
                     mark_worker_useful_owner_text(task_id)
+                    if first_sentence_ready(result.content or ""):
+                        note_worker_first_sentence(task_id)
 
-                if force_final:
+                if force_final and workflow is None:
                     content = (result.content or "").strip() or (
                         "Task finished. The tool log contains the actions that were taken and verified."
                     )
@@ -2708,8 +3422,8 @@ class AgentRuntime:
                     continue
 
                 parsed = parse_plan_block(result.content or "")
-                if best_of_n_complete and not awaiting_plan_selection:
-                    if parsed.get("end_state") or parsed.get("acceptance_criteria") or parsed.get("plan"):
+                if workflow is None and best_of_n_complete and not awaiting_plan_selection:
+                    if workflow is None and (parsed.get("end_state") or parsed.get("acceptance_criteria") or parsed.get("plan")):
                         working.apply_plan(parsed, prompt)
                         await self._update(
                             task_id,
@@ -2732,15 +3446,15 @@ class AgentRuntime:
                             await record_trajectory(task_id, working, "failed")
                             await complete_coding_route(task_id, "failed", call_error)
                             return
-                        messages.append(ChatMessage(role="user", content=(
+                        messages.append(internal_user_message(
                             f"Your tool call was rejected: {call_error} Return one valid call using only the offered schemas."
-                        )))
+                        ))
                         continue
                     invalid_tool_turns = 0
                     tools_used = True
                     best_of_n_complete = True
                     awaiting_plan_selection = False
-                    if parsed.get("end_state") or parsed.get("acceptance_criteria") or parsed.get("plan"):
+                    if workflow is None and (parsed.get("end_state") or parsed.get("acceptance_criteria") or parsed.get("plan")):
                         working.apply_plan(parsed, prompt)
                         await self._update(
                             task_id,
@@ -2921,6 +3635,7 @@ class AgentRuntime:
                             note_contract_tool(working, name, arguments, observation, success=True)
                             note_cyber_tool(working, name, arguments, observation, success=True)
                         working.note_tool(name, observation, not failed)
+                        self._note_memory_tool(working, name, arguments, not failed)
                         messages.append(ChatMessage(role="tool", name=name, tool_call_id=call["id"], content=observation))
                         if attach:
                             messages.append(_image_message(attach))
@@ -2939,7 +3654,7 @@ class AgentRuntime:
                         working.next_action = "recover with a different strategy"
                         recovering = True
                         await BUS.publish(task_id, "retry", "Choosing a recovery strategy", guidance[:1500], stage="diagnose")
-                        messages.append(ChatMessage(role="user", content=guidance))
+                        messages.append(internal_user_message(guidance))
                         expert = await self._maybe_consult_expert(
                             task_id,
                             working,
@@ -2955,24 +3670,23 @@ class AgentRuntime:
                         )
                         if expert:
                             messages.append(
-                                ChatMessage(
-                                    role="user",
-                                    content="Expert 27B analysis (execute this plan with tools; do not wait):\n" + expert,
+                                internal_user_message(
+                                    "Expert 27B analysis (execute this plan with tools; do not wait):\n" + expert,
                                 )
                             )
                     elif verifying and verify_tool_rounds >= policy.max_verify_tools:
                         force_final = True
-                        messages.append(ChatMessage(role="user", content=STOP_AND_REPORT))
+                        messages.append(internal_user_message(STOP_AND_REPORT))
                     elif not verifying and tool_rounds >= policy.force_verify_after:
                         verifying = True
                         working.next_action = "independent verification"
                         await self._update(task_id, stage="verify", current_action="Independent verification")
                         await BUS.publish(task_id, "stage", "Independent verification pass", stage="verify")
-                        messages.append(ChatMessage(role="user", content=VERIFY_PROMPT))
+                        messages.append(internal_user_message(VERIFY_PROMPT))
                     elif same_tool_streak >= 3 and not verifying:
                         verifying = True
                         await BUS.publish(task_id, "stage", "Independent verification pass", stage="verify")
-                        messages.append(ChatMessage(role="user", content=VERIFY_PROMPT))
+                        messages.append(internal_user_message(VERIFY_PROMPT))
                     await self._update(
                         task_id,
                         conversation_json=serialize_messages(messages),
@@ -2999,7 +3713,7 @@ class AgentRuntime:
                             f"{len(plan_candidates)} strategies",
                             stage="plan",
                         )
-                        messages.append(ChatMessage(role="user", content=best_of_n_select_prompt(plan_candidates)))
+                        messages.append(internal_user_message(best_of_n_select_prompt(plan_candidates)))
                         continue
                     best_of_n_complete = True
                     if parsed.get("end_state") or parsed.get("acceptance_criteria") or parsed.get("plan"):
@@ -3034,20 +3748,19 @@ class AgentRuntime:
                         format_selected_plan(chosen)[:1500],
                         stage="plan",
                     )
-                    messages.append(ChatMessage(role="user", content=format_selected_plan(chosen)))
+                    messages.append(internal_user_message(format_selected_plan(chosen)))
                     continue
 
                 if policy.critic_pass and not critic_done and not verifying:
                     critic_done = True
                     critic_turn = True
                     await BUS.publish(task_id, "stage", "Critiquing plan", stage="plan")
-                    messages.append(ChatMessage(role="user", content=CRITIC_PROMPT))
+                    messages.append(internal_user_message(CRITIC_PROMPT))
                     continue
                 if not tools_used:
                     messages.append(
-                        ChatMessage(
-                            role="user",
-                            content="Now execute the plan with tools. Do not conclude until the end state exists on disk or in the environment.",
+                        internal_user_message(
+                            "Now execute the plan with tools. Do not conclude until the end state exists on disk or in the environment.",
                         )
                     )
                     continue
@@ -3056,11 +3769,35 @@ class AgentRuntime:
                     working.next_action = "independent verification"
                     await self._update(task_id, stage="verify", current_action="Independent verification", compact_memory=working.dumps())
                     await BUS.publish(task_id, "stage", "Independent verification pass", stage="verify")
-                    messages.append(ChatMessage(role="user", content=VERIFY_PROMPT))
+                    messages.append(internal_user_message(VERIFY_PROMPT))
                     continue
                 if (policy.require_verify_tools or skill_requires_verify) and verify_tool_rounds == 0:
                     if not evidence_from_working(working).verified:
-                        messages.append(ChatMessage(role="user", content=VERIFY_REQUIRED_PROMPT))
+                        messages.append(internal_user_message(VERIFY_REQUIRED_PROMPT))
+                        continue
+                if workflow is not None and sum(s.status != "completed" for s in workflow.steps) > 1:
+                    await workflow.finish_current(content or "Stage independently verified with the recorded tool evidence.")
+                    if workflow.current is not None:
+                        await workflow.mark_running()
+                        active_prompt = workflow.prompt()
+                        # No prior assistant/tool transcript enters the next prompt.
+                        messages = ([workflow_system] if workflow_system else []) + [
+                            ChatMessage(role="user", content=active_prompt),
+                            internal_user_message(plan_prompt),
+                        ]
+                        verifying = tools_used = critic_done = force_final = False
+                        workflow_phase_start = _step + 1
+                        verify_tool_rounds = tool_rounds = 0
+                        consecutive_failures = invalid_tool_turns = same_tool_streak = 0
+                        recent_hashes.clear()
+                        working.next_action = workflow.current.prompt
+                        working.current_state = content[:2000]
+                        working.observations.clear()
+                        working.recent_tool_outputs.clear()
+                        working.verified = False
+                        await self._update(task_id, stage="act", current_action=f"Prompt {workflow.current.ordinal}/{len(workflow.steps)}: {workflow.current.kind}",
+                                           conversation_json=serialize_messages(messages), compact_memory=working.dumps())
+                        await BUS.publish(task_id, "stage", "Next stored task prompt", working.next_action, stage="act")
                         continue
                 working.verified = True
                 verification = content or "Independent verification pass completed; acceptance criteria checked."
@@ -3080,7 +3817,16 @@ class AgentRuntime:
             await complete_coding_route(task_id, "cancelled")
             await self._release_lazy_vision()
             raise
+        except (StepSuperseded, RunNotRecoverable) as exc:
+            # Another runner took this task's step over (or already finished the task): its outcome stands,
+            # so this runner stops without writing a terminal state over it.
+            log.warning("task %s: runner stopped, superseded: %s", task_id, exc)
+            await self._release_lazy_vision()
+        except InputsChanged:
+            error, reply = await model_inputs_changed_reasons(task_id)
+            await self._fail_task(task_id, error, working, metrics, spoken=reply)
         except Exception as exc:
+            log.exception("Agent task %s failed", task_id)
             await self._fail_task(task_id, str(exc), working, metrics)
         finally:
             if progress_watch is not None:
@@ -3125,6 +3871,49 @@ class AgentRuntime:
         )
         return text
 
+    async def _ensure_owner_memory(self, task_id: str, prompt: str, working: WorkingState) -> bool:
+        """Write a remember-request before the model loop. False means the task already failed."""
+        from ..memory.owner_facts import is_memory_store_request, remember_owner_fact
+
+        if not is_memory_store_request(prompt) or working.memory_stored:
+            return True
+        outcome = await remember_owner_fact(prompt, task_id=task_id)
+        working.memory_stored = bool(outcome.get("stored"))
+        detail = (
+            f"Stored: {outcome.get('content') or ''}"
+            if working.memory_stored
+            else (outcome.get("repo_error") or outcome.get("vault_error") or "memory write failed")
+        )
+        await self._update(
+            task_id,
+            compact_memory=working.dumps(),
+            current_action="Remembered fact stored" if working.memory_stored else "Memory store failed",
+        )
+        await BUS.publish(
+            task_id,
+            "progress" if working.memory_stored else "error",
+            "Remembered fact stored" if working.memory_stored else "Could not store the fact",
+            str(detail)[:1500],
+            stage="act",
+        )
+        if working.memory_stored:
+            return True
+        await self._fail_task(
+            task_id,
+            "I could not store that fact, so this task did not succeed.",
+            working,
+            None,
+            current_action="Failed: memory was not stored",
+        )
+        return False
+
+    def _note_memory_tool(self, working: WorkingState, name: str, arguments: dict[str, Any], success: bool) -> None:
+        if not success or name != "vault_memory":
+            return
+        action = str((arguments or {}).get("action") or "").strip().lower()
+        if action in {"create", "append", "edit"}:
+            working.memory_stored = True
+
     async def _execute_tool_ex(
         self,
         task_id: str,
@@ -3139,9 +3928,20 @@ class AgentRuntime:
         profile_id: str | None = None,
         grant_id: str | None = None,
     ) -> tuple[str, str | None]:
+        from .instruction_gate import tool_write_denied
+
+        async with SessionLocal() as session:
+            task_row = await session.get(Task, task_id)
+            owner_prompt = (task_row.prompt if task_row else "") or ""
+        denied_write = tool_write_denied(name, arguments, owner_prompt)
+        if denied_write:
+            await BUS.publish(task_id, "error", "File write refused", denied_write[:1500], stage="act")
+            return denied_write, None
         # Prefer gate_tool_call (via _tool_authorization) so existing hooks/tests that
         # monkeypatch app.agent.loop.gate_tool_call still observe the deny/allow boundary.
-        authz = _tool_authorization(
+        # Harm-veto / Laya decide() is sync CPU work — keep it off the event loop.
+        authz = await asyncio.to_thread(
+            _tool_authorization,
             name,
             arguments,
             approved=approved,
@@ -3151,7 +3951,8 @@ class AgentRuntime:
         )
         if not authz.allowed:
             return _authorization_observation(authz), None
-        decision = _side_effect_decision(
+        decision = await asyncio.to_thread(
+            _side_effect_decision,
             name,
             arguments,
             grant_id=grant_id,
@@ -3159,7 +3960,8 @@ class AgentRuntime:
             profile_id=profile_id,
             park_if_needed=False,
         )
-        if grant_id:
+        # reverse_engineer and self_development validate the grant against the exact change and spend it themselves.
+        if grant_id and name not in {"reverse_engineer", "self_development"}:
             from ..policy.approval_grant import consume_grant
 
             try:

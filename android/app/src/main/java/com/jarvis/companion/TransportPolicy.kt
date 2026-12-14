@@ -35,7 +35,41 @@ object TransportPolicy {
 
     fun orderedForReachability(addresses: Iterable<String>): List<String> {
         val distinct = addresses.map { origin(it) }.distinct()
-        return distinct.sortedWith(compareBy({ reachabilityRank(it) }, { it }))
+        return distinct.sortedWith(
+            compareBy(
+                { reachabilityRank(it) },
+                { RemoteEndpoints.tier(it) },
+                { lanCandidateRank(it) },
+                { it },
+            ),
+        )
+    }
+
+    /**
+     * RFC-0215: the pinned desktop's list is authoritative. Origins it no longer lists are
+     * dropped (a stale LAN or Tailscale address must not keep being dialled). An empty
+     * list carries no information, so the known set is kept.
+     */
+    fun mergeConnectionEndpoints(existing: Iterable<String>, incoming: Iterable<String>): List<String> {
+        val live = incoming.mapNotNull { runCatching { origin(it) }.getOrNull() }
+        if (live.isEmpty()) return orderedForReachability(existing.mapNotNull { runCatching { origin(it) }.getOrNull() })
+        return orderedForReachability(live).take(8)
+    }
+
+    fun absorbMatchingLanOrigin(
+        existing: Iterable<String>,
+        currentPin: String,
+        discoveredOrigin: String,
+        discoveredPin: String,
+    ): List<String>? {
+        val expected = currentPin.trim().lowercase()
+        val advertised = discoveredPin.trim().lowercase()
+        if (expected.length != 64 || advertised != expected) return null
+        val live = runCatching { origin(discoveredOrigin) }.getOrNull() ?: return null
+        // A pin-matching LAN beacon replaces stale LAN origins only; Tailscale origins the
+        // desktop listed stay (the authoritative /connection refresh prunes those).
+        val kept = existing.mapNotNull { runCatching { origin(it) }.getOrNull() }.filter { !isPrivateOrigin(it) }
+        return orderedForReachability(kept + live).take(8)
     }
 
     fun localIpv4Addresses(): List<String> = runCatching {
@@ -68,6 +102,7 @@ object TransportPolicy {
         val usable = rest.filter { it !in skip }
         val deferred = rest.filter { it in skip }
         val home = usable.filter { onAttachedLan(it, locals) }
+            .sortedWith(compareBy({ lanCandidateRank(it) }, { it }))
         if (home.isNotEmpty()) {
             val head = home.first()
             return (listOf(head) + usable.filter { it != head } + deferred).distinct()
@@ -93,7 +128,6 @@ object TransportPolicy {
         val host = runCatching { URI(endpoint).host?.trim().orEmpty() }.getOrDefault("")
         val locals = localIpv4.mapNotNull { parseLocal(it) }
         if (locals.isEmpty()) return false
-        if (isLanHostname(host)) return true
         val target = parseV4(host) ?: return false
         if (!isRfc1918(target)) return false
         return locals.any { (ip, prefix) -> sameNetwork(ip, target, prefix) }
@@ -147,11 +181,35 @@ object TransportPolicy {
 
     internal fun sameSlash24(a: IntArray, b: IntArray): Boolean = sameNetwork(a, b, 24)
 
+    internal fun isPrivateOrigin(value: String): Boolean = reachabilityRank(value) >= 2
+
+    /**
+     * Soft tie-break among RFC1918 dial targets when the phone is not already on
+     * that subnet: prefer ordinary home LAN (192.168) over Hyper-V/WSL-ish 172.16/12
+     * and VPN-ish 10/8. Tailscale and public origins keep reachabilityRank/tier.
+     */
+    internal fun lanCandidateRank(value: String): Int {
+        val host = runCatching { URI(value).host?.trim()?.lowercase().orEmpty() }.getOrDefault("")
+        if (host.isEmpty()) return 50
+        if (RemoteEndpoints.isTailscaleHost(host)) return 0
+        if (isLanHostname(host)) return 2
+        val octets = parseV4(host) ?: return 1
+        if (!isRfc1918(octets)) return 1
+        val a = octets[0]
+        val b = octets[1]
+        return when {
+            a == 192 && b == 168 -> 10
+            a == 172 && b in 16..31 -> 20
+            a == 10 -> 30
+            else -> 40
+        }
+    }
+
     internal fun reachabilityRank(value: String): Int {
         val host = runCatching { URI(value).host?.trim()?.lowercase().orEmpty() }.getOrDefault("")
         if (host.isEmpty()) return 2
         if (isLanHostname(host)) return 2
-        val numeric = host.matches(Regex("""^\d{1,3}(\.\d{1,3}){3}$""")) || host.contains(':')
+        val numeric = parseV4(host) != null || host.contains(':')
         if (!numeric) return 0
         val ip = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return 1
         return if (ip.isLoopbackAddress || ip.isLinkLocalAddress || ip.isSiteLocalAddress) 2 else 1

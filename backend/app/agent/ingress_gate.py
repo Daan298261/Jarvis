@@ -17,7 +17,7 @@ from ..memory.ingress_spill import (
     maybe_mirror_to_vault,
 )
 from ..providers.base import ChatMessage
-from .planning import is_plain_conversation
+from .planning import is_plain_conversation, requests_agent_tools
 
 # Hard ceilings — 50 KB pastes must never wait on a model to notice.
 HEURISTIC_BIG_CHARS = 12_000
@@ -90,6 +90,8 @@ def heuristic_size_class(text: str) -> str | None:
 
 
 def heuristic_needs_tools(text: str, task_class: str) -> bool | None:
+    if task_class == "reverse engineering" or requests_agent_tools(text):
+        return True
     if _ACTION_TOOL_RE.search(text or ""):
         return True
     if _FACTUAL_QA_RE.search(text or ""):
@@ -244,6 +246,9 @@ async def run_ingress_gate(
         gate.front_action = gate.front_action if gate.front_action != "final_basic" else "ack_continue"
     if tools_hint is not None:
         gate.needs_tools = bool(tools_hint)
+    # Tool-needed owner asks must not terminate as chat-only final_basic.
+    if gate.needs_tools and gate.front_action == "final_basic":
+        gate.front_action = "ack_continue"
 
     if gate.size_class == "big" and not blob_id and text:
         row = await store_ingress_blob(body=text, conversation_id=conversation_id, task_id=task_id)

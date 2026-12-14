@@ -9,12 +9,13 @@ import secrets
 from datetime import datetime, timezone
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import select, or_
 
+from ..inference.idle_unload import IDLE_UNLOAD
 from ..agent.loop import AGENT
 from ..api.tasks import _task_dict
 from ..config import load_settings
-from ..db.models import Conversation, Task, TaskEvent
+from ..db.models import Conversation, Task, TaskEvent, PortalProjectLink
 from ..db.session import SessionLocal
 from ..inference.manager import MANAGER
 from ..inference.profiles import PROFILES, profile_as_dict, profile_gguf
@@ -94,6 +95,7 @@ async def approve(task_id: str, token: str, approved: bool):
         if not task or hashlib.sha256((task.confirmation_payload or "").encode()).hexdigest() != approval["payload_hash"]:
             raise HTTPException(409, "The pending action has changed")
         try:
+            IDLE_UNLOAD.touch()  # an owner approval is an owner turn: lifts the Unload hold before the runner loads
             await AGENT.confirm_task(task_id, approved, expected_payload=task.confirmation_payload or "")
         except ValueError as exc:
             raise HTTPException(409, str(exc))
@@ -102,10 +104,14 @@ async def approve(task_id: str, token: str, approved: bool):
     return await task_snapshot(task_id)
 
 
-async def conversations():
+async def conversations(project_id: str | None = None):
     async with SessionLocal() as db:
-        items = (await db.execute(select(Conversation).order_by(Conversation.updated_at.desc()).limit(100))).scalars().all()
-    return [{"id": c.id, "title": c.title, "task_id": c.task_id, "updated_at": iso(c.updated_at)} for c in items]
+        query = select(Conversation)
+        if project_id:
+            linked = select(PortalProjectLink.link_id).where(PortalProjectLink.project_id == project_id, PortalProjectLink.link_type == "owner_chat")
+            query = query.where(or_(Conversation.project_id == project_id, Conversation.id.in_(linked)))
+        items = (await db.execute(query.order_by(Conversation.updated_at.desc()).limit(500))).scalars().all()
+    return [{"id": c.id, "title": c.title, "task_id": c.task_id, "project_id": c.project_id, "updated_at": iso(c.updated_at)} for c in items]
 
 
 async def conversation_detail(conversation_id: str):
@@ -116,12 +122,14 @@ async def conversation_detail(conversation_id: str):
         messages = json.loads(conversation.messages_json)
         output = []
         for message in messages:
+            # Owner chats persist `content`; phone/task chats persist `text`.
+            message = {**message, "text": message.get("text", message.get("content", ""))}
             output.append(message)
             if message.get("task_id"):
                 task = await db.get(Task, message["task_id"])
                 if task and task.result:
                     output.append({"id": task.id + ":assistant", "role": "assistant", "text": task.result, "task_id": task.id, "status": task.status})
-    return {"id": conversation.id, "title": conversation.title, "messages": output, "task_id": conversation.task_id}
+    return {"id": conversation.id, "title": conversation.title, "messages": output, "task_id": conversation.task_id, "project_id": conversation.project_id}
 
 
 async def submit(device_id: str, request_id: str, prompt: str, profile: str | None = None,
@@ -137,6 +145,7 @@ async def submit(device_id: str, request_id: str, prompt: str, profile: str | No
                 raise HTTPException(409, "Request ID reused with different content")
             await record_message(previous["conversation_id"], request_id, prompt, task_id, attachments)
             # The task has a deterministic ID, so a retry after a crash is safe.
+            IDLE_UNLOAD.touch()  # an owner-started task is a real owner turn: lifts the hold before it loads
             await AGENT.create_task(previous["task_prompt"], profile=previous["profile"], request_id=task_id)
             return {"task_id": task_id, "conversation_id": previous["conversation_id"]}
         selected = profile_choice(profile)
@@ -165,6 +174,7 @@ async def submit(device_id: str, request_id: str, prompt: str, profile: str | No
         with database() as db:
             put(db, "submission", task_id, {"fingerprint": fingerprint, "conversation_id": cid, "task_prompt": task_prompt, "profile": selected})
         await record_message(cid, request_id, prompt, task_id, attachments)
+        IDLE_UNLOAD.touch()  # an owner-started task is a real owner turn: lifts the hold before it loads
         await AGENT.create_task(task_prompt, profile=selected, request_id=task_id)
     return {"task_id": task_id, "conversation_id": cid}
 
@@ -191,6 +201,8 @@ async def events(after: int, limit: int = 100):
 
 
 def studio_capabilities():
-    return {"provider": "blackgrid", "available": False,
-            "detail": "BlackGrid Multimedia Studio integration is planned. Generation is not connected yet.",
-            "contract_version": 1, "operations": ["projects", "image", "video", "audio", "takes", "timeline", "stitch", "artifacts"]}
+    from ..studio.blackgrid_runtime import studio_capabilities as blackgrid_caps
+
+    caps = blackgrid_caps()
+    caps["contract_version"] = 1
+    return caps

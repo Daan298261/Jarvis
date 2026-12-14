@@ -152,6 +152,8 @@ async def test_voice_listen_returns_structured_stt_error(jarvis_env, monkeypatch
     assert response.status_code == 503
     body = response.body.decode("utf-8")
     assert "stt_empty" in body
+    assert "No clear speech was detected." in body
+    assert "Windows speech recognition did not detect any speech." not in body
     assert "install_hint" in body
 
 

@@ -3,12 +3,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import uuid
 from collections import defaultdict
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Literal, TypedDict
 import time
 
 from ..config import load_settings
+from ..inference.idle_unload import IDLE_UNLOAD
 from ..inference.manager import MANAGER
 from ..inference.profiles import resolve_profile
 from ..providers.base import ChatMessage
@@ -21,22 +23,30 @@ from .chat_delivery import (
     pending_chat_tts_text,
     publish_owner_text,
     stream_speak_offset,
+    stream_spoken_prefix,
 )
 from .weather import weather_system_message
 from ..events import BUS
+from ..tts.persona_speech import schedule_persona_switch_announcement, speech_lane_for_model
 from ..agent.front_responder import (
+    QueueSentenceWatch,
     TwoLaneTiming,
+    ack_is_held,
+    front_worker_should_overlap,
     generate_front_reply,
     is_safe_front_speech,
     last_front_timing,
     note_front_audio,
     record_front_timing,
+    live_text_update,
     resolve_front_model_id,
     run_two_lane_chat,
+    should_prefetch_turn_retrieval,
     spawn_context_expand_keep_busy,
     terminal_front_completes_turn,
+    wait_for_late_ack,
 )
-from ..agent.planning import requests_agent_tools
+from ..agent.planning import requests_agent_tools, route_request
 from ..agent.segmented_input import condense_segments
 from .inference_context import ensure_context_for_messages, model_lane_event_payload
 from ..agent.background_verify import schedule_background_verification
@@ -55,6 +65,73 @@ If a live briefing is attached, use those facts and do not invent numbers.
 Use internal reasoning when useful, but provide only the concise answer rather than hidden reasoning."""
 
 OWNER_CHAT_MAX_TOKENS = 512
+
+log = logging.getLogger(__name__)
+
+# RFC-0218 S2: reasons that move the active persona. Stays never reach the stream.
+PERSONA_SWITCH_REASONS = frozenset({"intent", "explicit_name"})
+
+
+# Owner-chat stream event: the backend changed the active persona this turn.
+# Functional form because ``from`` is a Python keyword.
+PersonaSwitchedEvent = TypedDict(
+    "PersonaSwitchedEvent",
+    {
+        "type": Literal["persona_switched"],
+        "conversation_id": str,
+        "from": str,
+        "to": str,
+        "reason": Literal["intent", "explicit_name"],
+        "decision_source": str,
+        "confidence": float,
+    },
+)
+
+
+class PersonaSwitchFailedEvent(TypedDict):
+    """Owner-chat stream event: a switch was decided but the persona could not bind."""
+
+    type: Literal["persona_switch_failed"]
+    conversation_id: str
+    to: str
+    error: str
+    detail: str
+
+
+def apply_persona_switch(intent: Any, conversation_id: str) -> dict[str, Any] | None:
+    """Activate the decided persona through the one activation path.
+
+    Returns the stream event to emit, or None when the turn stays. A bind failure
+    (voice pack missing) keeps the previous persona and is reported, not hidden.
+    """
+    if intent is None or not intent.switch or intent.reason not in PERSONA_SWITCH_REASONS:
+        return None
+    from .named_persona import NamedPersonaBindError, apply_main_persona
+
+    try:
+        apply_main_persona(intent.to)
+    except NamedPersonaBindError as exc:
+        log.warning(
+            "persona_intent_switch: could not activate %s (%s): %s", intent.to, exc.code, exc.detail
+        )
+        failed: PersonaSwitchFailedEvent = {
+            "type": "persona_switch_failed",
+            "conversation_id": conversation_id,
+            "to": intent.to,
+            "error": exc.code,
+            "detail": exc.detail,
+        }
+        return dict(failed)
+    switched: PersonaSwitchedEvent = {
+        "type": "persona_switched",
+        "conversation_id": conversation_id,
+        "from": intent.current,
+        "to": intent.to,
+        "reason": intent.reason,
+        "decision_source": intent.decision_source,
+        "confidence": float(intent.confidence),
+    }
+    return dict(switched)
 
 
 def owner_chat_max_tokens(profile: Any | None = None) -> int:
@@ -189,6 +266,76 @@ async def _owner_messages(
     return messages
 
 
+async def _overlap_owner_worker(
+    *,
+    cancel: asyncio.Event,
+    queue: asyncio.Queue,
+    errors: list[BaseException],
+    settings: Any,
+    profile: Any,
+    conversation_id: str,
+    cleaned: str,
+    hydrate_task: asyncio.Task,
+    weather_task: asyncio.Task,
+    retrieval_task: asyncio.Task | None = None,
+) -> None:
+    """Load and stream the worker while the front reply is still in flight.
+
+    Tokens land in ``queue``. Speech stays gated until the front line is spoken.
+    ``cancel`` is set when the front reply ends the turn, so this task must not
+    be what a terminal greeting uses — callers only spawn it for handoff heuristics.
+    Retrieval, when scheduled, is the turn-start task — this path does not compose again.
+    """
+    try:
+        briefing = await weather_task
+        if cancel.is_set():
+            return
+        if not MANAGER.provider or not MANAGER.state.loaded:
+            await MANAGER.load(settings, profile.name)
+        if cancel.is_set():
+            return
+        if retrieval_task is not None:
+            built = await retrieval_task
+            if cancel.is_set() or not built:
+                return
+            worker_messages, _working = built
+            if briefing:
+                worker_messages = list(worker_messages)
+                worker_messages.insert(1, ChatMessage(role="system", content=briefing))
+        else:
+            await hydrate_task
+            if cancel.is_set():
+                return
+            worker_messages = await _owner_messages(conversation_id, cleaned, briefing)
+        if cancel.is_set():
+            return
+        await ensure_context_for_messages(
+            worker_messages,
+            settings=settings,
+            profile_name=profile.name,
+        )
+        if cancel.is_set():
+            return
+        active = resolve_profile(settings.inference.profile)
+        async for delta in MANAGER.chat_stream(
+            worker_messages,
+            temperature=active.temperature,
+            top_p=active.top_p,
+            top_k=active.top_k,
+            max_tokens=owner_chat_max_tokens(active),
+            thinking=False,
+        ):
+            if cancel.is_set():
+                break
+            await queue.put(delta)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        errors.append(exc)
+    finally:
+        await queue.put(None)
+
+
 async def stream_owner_chat(
     user_text: str,
     *,
@@ -199,9 +346,25 @@ async def stream_owner_chat(
     if not cleaned:
         yield {"type": "error", "detail": "Message is empty"}
         return
+    IDLE_UNLOAD.touch()  # a user turn: resets idle clocks and lifts Unload's hold before any load
 
     cid = _ensure_conversation(conversation_id)
     yield {"type": "start", "conversation_id": cid}
+
+    from ..engine_mode import model_enabled, reflex_only_reply
+    engine_settings = load_settings()
+    if not model_enabled(engine_settings):
+        reply, source = await reflex_only_reply(cleaned, engine_settings)
+        _conversations[cid] = list(await hydrate_conversation(cid)) + [
+            ChatMessage(role="user", content=cleaned), ChatMessage(role="assistant", content=reply),
+        ]
+        from ..projects.portal_store import save_owner_conversation
+        await save_owner_conversation(cid, _conversations[cid], title=cleaned[:120])
+        delivery = await publish_owner_text(reply, source="owner_chat", user_prompt=cleaned, lane="front")
+        yield {"type": "delta", "text": reply}
+        yield {"type": "done", "conversation_id": cid, "text": reply, "reply": reply,
+               "engine_mode": "reflex_only", "decision_source": source, "tts_id": delivery.get("tts_id")}
+        return
 
     from ..agent.planning import simple_app_control, simple_file_control
 
@@ -216,22 +379,21 @@ async def stream_owner_chat(
         except Exception as exc:
             yield {"type": "error", "detail": f"Could not start tool run: {exc}"[:500]}
             return
-        spoken = "Right — I'll run that with the agent harness and tools on this PC."
+        # One ack only: the agent loop's front lane owns ack_continue / handoff
+        # speech. This shell path must not speak a second harness line.
         _conversations.setdefault(cid, [])
         _conversations[cid].append(ChatMessage(role="user", content=cleaned))
-        _conversations[cid].append(ChatMessage(role="assistant", content=spoken))
-        await publish_owner_text(spoken, source="owner_chat", speak=True, user_prompt=cleaned)
         yield {
             "type": "task_delegated",
             "conversation_id": cid,
             "task_id": task.id,
-            "reply": spoken,
+            "reply": "",
         }
-        yield {"type": "done", "conversation_id": cid, "reply": spoken}
+        yield {"type": "done", "conversation_id": cid, "reply": "", "ack": "loop"}
         return
 
     from ..agent.context_policy import profile_cap
-    from ..agent.intake import plan_owner_intake, start_sequential_chain
+    from ..agent.intake import plan_owner_intake
 
     intake = await asyncio.to_thread(
         plan_owner_intake,
@@ -247,29 +409,22 @@ async def stream_owner_chat(
             stage="owner_chat",
         )
     if intake.strategy == "sequential":
+        from ..agent.loop import AGENT
         try:
-            chain = await start_sequential_chain(intake, conversation_id=cid)
+            task = await AGENT.create_task(cleaned)
         except Exception as exc:
             yield {"type": "error", "detail": f"Could not start the long-message run: {exc}"[:500]}
             return
-        spoken = (
-            f"That's a long one (about {intake.tokens:,} tokens). I split it into "
-            f"{len(intake.segments)} parts and I'm working through them in order; "
-            "each part picks up the result of the one before."
-        )
         _conversations.setdefault(cid, [])
         _conversations[cid].append(ChatMessage(role="user", content=cleaned[:2000]))
-        _conversations[cid].append(ChatMessage(role="assistant", content=spoken))
-        await publish_owner_text(spoken, source="owner_chat", speak=True, user_prompt=cleaned[:2000])
         yield {
             "type": "task_delegated",
             "conversation_id": cid,
-            "task_id": chain["task_ids"][0],
-            "intake_chain_id": chain["id"],
+            "task_id": task.id,
             "intake": intake.as_dict(),
-            "reply": spoken,
+            "reply": "",
         }
-        yield {"type": "done", "conversation_id": cid, "reply": spoken}
+        yield {"type": "done", "conversation_id": cid, "reply": "", "ack": "loop"}
         return
     worker_text = cleaned
 
@@ -286,6 +441,22 @@ async def stream_owner_chat(
     settings = load_settings()
     profile = resolve_profile(settings.inference.profile)
     turn_started = time.perf_counter()
+    from ..agent.request_routing import evaluate_request_route
+
+    turn = await evaluate_request_route(
+        cleaned,
+        route_request(cleaned),
+        settings=settings,
+        decision_tier=str(getattr(settings.decision, "tier", "") or "local"),
+    )
+    # RFC-0218 S2: activate before any speech so every line this turn (switch
+    # line, front ack, worker reply) resolves to the new persona's voice. The
+    # switch line is fire-and-forget; the turn continues without confirmation.
+    persona_event = apply_persona_switch(turn.persona_intent, cid)
+    if persona_event is not None:
+        yield persona_event
+        if persona_event["type"] == "persona_switched":
+            schedule_persona_switch_announcement(persona_event["to"])
     stream_key = f"owner:{cid}"
     clear_stream_speak_state(stream_key)
     early_tts_ids: list[str] = []
@@ -293,16 +464,69 @@ async def stream_owner_chat(
     front_text_emitted = False
 
     # Front-first: do not await weather HTTP or DB hydrate before first text/TTS.
-    # Memory-resident turns are enough for the tiny front lane; worker prep awaits
-    # the deferred tasks below (RFC-0117 / agent-loop front-before-retrieval).
+    # Retrieval starts beside the front lane and is cancelled on terminal turns.
     history = list(_conversations.get(cid, []))
     hydrate_task = asyncio.create_task(hydrate_conversation(cid))
     weather_task = asyncio.create_task(weather_system_message(cleaned))
+    overlap_cancel = asyncio.Event()
+    overlap_queue: asyncio.Queue = asyncio.Queue()
+    overlap_errors: list[BaseException] = []
+    overlap_task: asyncio.Task | None = None
+    retrieval_task: asyncio.Task | None = None
+    sentence_watch: QueueSentenceWatch | None = None
+    worker_speech_gate = asyncio.Event()
+    from ..memory.obsidian_vault import vault_ask_requires_working_set
+
+    if should_prefetch_turn_retrieval(
+        cleaned,
+        vault_required=vault_ask_requires_working_set(cleaned),
+        action=turn.front_action,
+        decision=turn,
+    ):
+
+        async def _prefetch_owner_working_set():
+            await hydrate_task
+            if overlap_cancel.is_set():
+                return None
+            return await compose_owner_turn_messages(cid, cleaned, None)
+
+        retrieval_task = asyncio.create_task(_prefetch_owner_working_set())
+
+    def _arm_worker_overlap() -> None:
+        nonlocal overlap_task, sentence_watch
+        if overlap_task is not None:
+            return
+        overlap_task = asyncio.create_task(
+            _overlap_owner_worker(
+                cancel=overlap_cancel,
+                queue=overlap_queue,
+                errors=overlap_errors,
+                settings=settings,
+                profile=profile,
+                conversation_id=cid,
+                cleaned=cleaned,
+                hydrate_task=hydrate_task,
+                weather_task=weather_task,
+                retrieval_task=retrieval_task,
+            )
+        )
+        sentence_watch = QueueSentenceWatch(overlap_queue)
+        sentence_watch.start()
+
+    if front_worker_should_overlap(
+        settings,
+        cleaned,
+        strategy=intake.strategy,
+        action=turn.front_action,
+        decision=turn,
+    ):
+        _arm_worker_overlap()
 
     prefetched_front = await generate_front_reply(
         cleaned,
         history=history,
         settings=settings,
+        turn_decision=turn,
         turn_started=turn_started,
     )
     front_safe = bool(
@@ -310,7 +534,30 @@ async def stream_owner_chat(
         and prefetched_front.action != "silent_skip"
         and is_safe_front_speech(prefetched_front.action, prefetched_front.text)
     )
-    if front_safe:
+    ack_suppressed = False
+    emit_front_now = False
+    if front_safe and terminal_front_completes_turn(prefetched_front.action):
+        # final_basic / ask_clarification stay immediate — no hold.
+        emit_front_now = True
+    elif front_safe and ack_is_held(prefetched_front.action):
+        if intake.strategy == "direct":
+            _arm_worker_overlap()
+        ready = sentence_watch.ready if sentence_watch is not None else asyncio.Event()
+        if await wait_for_late_ack(
+            prefetched_front.action,
+            turn_started=turn_started,
+            worker_ready=ready,
+        ):
+            emit_front_now = True
+        else:
+            # Worker sentence beat the hold: do not show or speak the ack.
+            ack_suppressed = True
+            front_text_emitted = True
+            worker_speech_gate.set()
+    elif front_safe:
+        emit_front_now = True
+
+    if emit_front_now:
         # Emit ONLY validated sanitized text — never raw model chunks / JSON envelopes.
         safe_text = (prefetched_front.text or "").strip()
         chunks = [safe_text] if safe_text else []
@@ -338,6 +585,8 @@ async def stream_owner_chat(
                 source="owner_chat",
                 stream_key=stream_key,
                 user_prompt=cleaned,
+                lane="front",
+                model=prefetched_front.model or "",
             )
             if not early_id:
                 delivery = await publish_owner_text(
@@ -345,12 +594,18 @@ async def stream_owner_chat(
                     source="owner_chat",
                     speak=True,
                     user_prompt=cleaned,
+                    lane="front",
+                    model=prefetched_front.model or "",
                 )
                 if delivery.get("tts_id"):
                     early_tts_ids.append(str(delivery["tts_id"]))
                     # publish_owner_text does not advance the stream cursor;
                     # mark it so the final reply path cannot re-speak.
-                    mark_stream_spoken(stream_key, len(prefetched_front.text))
+                    mark_stream_spoken(
+                        stream_key,
+                        len(prefetched_front.text),
+                        prefix=prefetched_front.text,
+                    )
             else:
                 early_tts_ids.append(early_id)
                 await BUS.publish_ephemeral(
@@ -364,6 +619,7 @@ async def stream_owner_chat(
             note_front_audio(None, audio_ms)
             prefetched_front.first_audio_ms = audio_ms
             front_spoken_early = True
+            worker_speech_gate.set()
 
         # final_basic / ask_clarification: complete without loading the worker —
         # unless RFC-0107 requires the vault working set (bound + vault-relevant).
@@ -408,6 +664,8 @@ async def stream_owner_chat(
                     speak=True,
                     user_prompt=cleaned,
                     tts_char_offset=stream_speak_offset(stream_key),
+                    lane="front",
+                    model=prefetched_front.model or "",
                 )
                 clear_stream_speak_state(stream_key)
                 tts_id = (
@@ -417,10 +675,23 @@ async def stream_owner_chat(
                 )
                 hydrate_task.cancel()
                 weather_task.cancel()
+                overlap_cancel.set()
+                if sentence_watch is not None:
+                    sentence_watch.stop()
+                if retrieval_task is not None:
+                    retrieval_task.cancel()
+                if overlap_task is not None:
+                    overlap_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await hydrate_task
                 with contextlib.suppress(asyncio.CancelledError):
                     await weather_task
+                if retrieval_task is not None:
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await retrieval_task
+                if overlap_task is not None:
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await overlap_task
                 yield {
                     "type": "done",
                     "conversation_id": cid,
@@ -436,10 +707,17 @@ async def stream_owner_chat(
                 return
             # Fall through to worker so compose_turn_working_set runs with vault hits.
 
-    history = await hydrate_task
-    briefing = await weather_task
+    if front_spoken_early or not front_safe:
+        worker_speech_gate.set()
 
-    if not MANAGER.provider or not MANAGER.state.loaded:
+    if overlap_task is None:
+        history = await hydrate_task
+        briefing = await weather_task
+    else:
+        history = list(_conversations.get(cid, []))
+        briefing = None
+
+    if overlap_task is None and (not MANAGER.provider or not MANAGER.state.loaded):
         try:
             await BUS.publish_ephemeral(
                 OWNER_CHAT_CHANNEL,
@@ -453,12 +731,23 @@ async def stream_owner_chat(
             yield {"type": "error", "detail": f"Inference model is not loaded: {exc}"[:500]}
             return
 
-    if not MANAGER.provider:
+    if overlap_task is None and not MANAGER.provider:
         yield {"type": "error", "detail": "Inference model is not loaded"}
         return
 
-    worker_messages = await _owner_messages(cid, cleaned, briefing)
-    if intake.strategy == "compress":
+    worker_messages: list[ChatMessage] = []
+    if overlap_task is None:
+        built = None
+        if retrieval_task is not None:
+            built = await retrieval_task
+        if built:
+            worker_messages, _working = built
+            if briefing:
+                worker_messages = list(worker_messages)
+                worker_messages.insert(1, ChatMessage(role="system", content=briefing))
+        else:
+            worker_messages = await _owner_messages(cid, cleaned, briefing)
+    if overlap_task is None and intake.strategy == "compress":
         async def _segment_progress(index: int, total: int) -> None:
             await BUS.publish_ephemeral(
                 OWNER_CHAT_CHANNEL,
@@ -512,28 +801,45 @@ async def stream_owner_chat(
 
         spawn_context_expand_keep_busy(on_spoken=_on_spoken)
 
-    ctx_meta = await ensure_context_for_messages(
-        worker_messages,
-        settings=settings,
-        profile_name=profile.name,
-        on_expanding=_speak_context_expand,
-        bus_channel=OWNER_CHAT_CHANNEL,
-    )
-    profile = resolve_profile(settings.inference.profile)
-    worker_model = str(getattr(MANAGER.provider, "model", "") or profile.name)
-    await BUS.publish_ephemeral(
-        OWNER_CHAT_CHANNEL,
-        "model_lane",
-        "Worker context",
-        model_lane_event_payload(
-            lane="worker",
-            model=worker_model,
-            extra=ctx_meta,
-        ),
-        stage="model",
-    )
+    if overlap_task is None:
+        ctx_meta = await ensure_context_for_messages(
+            worker_messages,
+            settings=settings,
+            profile_name=profile.name,
+            on_expanding=_speak_context_expand,
+            bus_channel=OWNER_CHAT_CHANNEL,
+        )
+        profile = resolve_profile(settings.inference.profile)
+        worker_model = str(getattr(MANAGER.provider, "model", "") or profile.name)
+        await BUS.publish_ephemeral(
+            OWNER_CHAT_CHANNEL,
+            "model_lane",
+            "Worker context",
+            model_lane_event_payload(
+                lane="worker",
+                model=worker_model,
+                extra=ctx_meta,
+            ),
+            stage="model",
+        )
 
     async def worker_stream():
+        if overlap_task is not None:
+            if sentence_watch is not None:
+                for item in await sentence_watch.finish():
+                    if item is None:
+                        if overlap_errors:
+                            raise overlap_errors[0]
+                        return
+                    yield item
+            while True:
+                item = await overlap_queue.get()
+                if item is None:
+                    break
+                yield item
+            if overlap_errors:
+                raise overlap_errors[0]
+            return
         async for delta in MANAGER.chat_stream(
             worker_messages,
             temperature=profile.temperature,
@@ -548,8 +854,11 @@ async def stream_owner_chat(
         # Front text/TTS already left the gate; do not re-append or re-speak it.
         if lane == "front" and (front_text_emitted or front_spoken_early):
             return
+        if lane != "front" and not worker_speech_gate.is_set():
+            await worker_speech_gate.wait()
         parts.append(delta)
         model_id = resolve_front_model_id(settings) if lane == "front" else worker_model
+        speech_lane = speech_lane_for_model(lane, model_id)
         await BUS.publish_ephemeral(
             OWNER_CHAT_CHANNEL,
             "model_lane",
@@ -563,6 +872,8 @@ async def stream_owner_chat(
             source="owner_chat",
             stream_key=stream_key,
             user_prompt=cleaned,
+            lane=speech_lane,
+            model=model_id,
         )
         if early_id:
             early_tts_ids.append(early_id)
@@ -583,23 +894,30 @@ async def stream_owner_chat(
             cleaned,
             history=history,
             settings=settings,
+            turn_decision=turn,
             turn_started=turn_started,
             worker_stream=worker_stream,
             on_delta=on_delta,
             prefetched_front=prefetched_front if prefetched_front.text else None,
+            suppress_front=ack_suppressed,
         ):
             kind = event.get("type")
             if kind == "delta":
-                if event.get("lane") == "front" and front_text_emitted:
+                if event.get("lane") == "front" and (front_text_emitted or ack_suppressed):
+                    continue
+                if event.get("lane") != "front":
+                    # Worker text is consolidated after the stream so a paraphrase
+                    # of the front line is not shown as a second block.
                     continue
                 yield {"type": "delta", "conversation_id": cid, "text": event.get("text") or "", "lane": event.get("lane")}
             elif kind == "front_response_completed":
                 front = event.get("reply")
                 text = getattr(front, "text", "") or ""
-                if text and not parts and not front_text_emitted:
+                if text and not parts and not front_text_emitted and not ack_suppressed:
                     yield {"type": "delta", "conversation_id": cid, "text": text, "lane": "front"}
                 if (
                     front
+                    and not ack_suppressed
                     and not front_spoken_early
                     and settings.front_responder.speak_immediately
                     and is_safe_front_speech(front.action, front.text)
@@ -610,6 +928,8 @@ async def stream_owner_chat(
                         source="owner_chat",
                         stream_key=stream_key,
                         user_prompt=cleaned,
+                        lane="front",
+                        model=getattr(front, "model", "") or "",
                     )
                     if not early_id:
                         delivery = await publish_owner_text(
@@ -617,10 +937,16 @@ async def stream_owner_chat(
                             source="owner_chat",
                             speak=True,
                             user_prompt=cleaned,
+                            lane="front",
+                            model=getattr(front, "model", "") or "",
                         )
                         if delivery.get("tts_id"):
                             early_tts_ids.append(str(delivery["tts_id"]))
-                            mark_stream_spoken(stream_key, len(front.text or ""))
+                            mark_stream_spoken(
+                                stream_key,
+                                len(front.text or ""),
+                                prefix=front.text or "",
+                            )
                     elif early_id:
                         early_tts_ids.append(early_id)
                         await BUS.publish_ephemeral(
@@ -636,11 +962,21 @@ async def stream_owner_chat(
                             float(getattr(front, "first_audio_ms", 0.0) or 0.0),
                             (time.perf_counter() - turn_started) * 1000,
                         )
+                worker_speech_gate.set()
+            elif kind in {"front_response_skipped", "worker_response_started"}:
+                worker_speech_gate.set()
             elif kind == "done":
                 done = event
     except Exception as exc:
         await nudger.stop()
+        worker_speech_gate.set()
+        overlap_cancel.set()
+        if overlap_task is not None:
+            overlap_task.cancel()
         clear_stream_speak_state(stream_key)
+        from ..tts.persona_speech import announce_stream_stall
+
+        await announce_stream_stall(exc, source="owner_chat")
         yield {"type": "error", "detail": str(exc)[:500]}
         return
     finally:
@@ -648,6 +984,16 @@ async def stream_owner_chat(
 
     reply = ((done or {}).get("text") or "".join(parts)).strip()
     if reply:
+        front_line = "" if ack_suppressed or not front_text_emitted else (prefetched_front.text or "").strip()
+        update = live_text_update(front_line, reply)
+        if update:
+            mode, payload = update
+            yield {
+                "type": "replace_previous_text" if mode == "replace" else "delta",
+                "conversation_id": cid,
+                "text": payload,
+                "lane": "worker",
+            }
         # History keeps what the worker saw, so a compressed paste stays compressed next turn.
         _conversations[cid].append(ChatMessage(role="user", content=worker_text))
         _conversations[cid].append(ChatMessage(role="assistant", content=reply))
@@ -675,6 +1021,9 @@ async def stream_owner_chat(
             speak=True,
             user_prompt=cleaned,
             tts_char_offset=stream_speak_offset(stream_key),
+            spoken_prefix=stream_spoken_prefix(stream_key),
+            lane="worker",
+            model=worker_model,
         )
         clear_stream_speak_state(stream_key)
         tts_id = early_tts_ids[0] if early_tts_ids and not delivery.get("tts_id") else delivery.get("tts_id")
@@ -682,17 +1031,14 @@ async def stream_owner_chat(
         front_action = (done or {}).get("front_action") or prefetched_front.action
         verify_scheduled = False
         if not terminal_front_completes_turn(str(front_action or "")):
-            from ..agent.planning import route_request
-
-            route = route_request(cleaned)
             verify_scheduled = schedule_background_verification(
                 cleaned,
                 reply,
                 source="owner_chat",
                 speak=True,
                 conversation_id=cid,
-                route_kind=route.kind,
-                task_class=route.task_class,
+                route_kind=turn.route.kind,
+                task_class=turn.route.task_class,
             )
         yield {
             "type": "done",

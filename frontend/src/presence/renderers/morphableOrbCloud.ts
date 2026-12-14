@@ -1,5 +1,5 @@
 import * as THREE from "three"
-import { presenceBudgets } from "../galaxyPresence"
+import { FIGURE_BUDGET_SCALE, presenceBudgets } from "../galaxyPresence"
 import {
   LIFECYCLE_MORPH_SECONDS,
   REST_TIGHTNESS,
@@ -14,6 +14,14 @@ import {
   resolvePresenceShape,
 } from "./shapes/catalog"
 import type { PresenceShapeId } from "./particleTypes"
+
+/**
+ * Draw ceiling from #541 (`02d7066`). Keeps persona morphs off the ~94k rebuild
+ * hitch. `FIGURE_BUDGET_SCALE` (82000) remains the authored additive energy.
+ */
+export const FIGURE_DRAW_SCALE = 42000
+/** Pre-#541 light restored on the samples still drawn (82000 / 42000). */
+export const FIGURE_SAMPLE_ENERGY = FIGURE_BUDGET_SCALE / FIGURE_DRAW_SCALE
 
 export const particleVertexShader = `
   attribute vec3 aPos;
@@ -51,6 +59,9 @@ export const particleVertexShader = `
   uniform vec2 uPointer;
   uniform float uPointerStrength;
   uniform float uGesture;
+  uniform vec2 uAvatarDeform;
+  uniform vec4 uLivingRig;
+  uniform vec3 uHeadPivot;
   varying float vGold;
   varying float vLight;
   varying float vFlow;
@@ -64,6 +75,12 @@ export const particleVertexShader = `
     float m = mix(morph01, lifecycle01, step(0.5, uRestRemap));
     vec3 p = mix(aPos, bPos, m);
     vPortraitColor = mix(aColor, bColor, m);
+    // Bounded edge feather movement and a soft surface ripple, using the same
+    // authored cloud. The face stays intact; there is no particle dissolution.
+    float avatarEdge = smoothstep(0.45, 1.4, abs(p.x)) * vPortraitColor.a;
+    p.y += avatarEdge * uAvatarDeform.x;
+    p.z += avatarEdge * uAvatarDeform.x * 0.45
+      + sin(p.y * 2.2) * uAvatarDeform.y;
     // Idle breathing loosens the same live cloud and lets it settle again.
     // The anatomical silhouette remains readable; this is not a texture pulse.
     float restPulse = uBreath * (1.0 - m) * uMotion;
@@ -77,6 +94,49 @@ export const particleVertexShader = `
     p.z += cos(aSeed * 23.0 + m * 3.0) * flight * 0.3 * uMotion;
     p.y += restPulse * 0.018 * smoothstep(-1.0, 0.15, p.y);
     float flow = mix(aFlow, bFlow, m);
+    if (uLivingRig.x > 1.5 && vPortraitColor.a > 0.5) {
+      if (flow > -0.5 && flow < 0.2) {
+        vec3 q = p - uHeadPivot;
+        float yaw = uLivingRig.y;
+        float pitch = uLivingRig.z;
+        q.xz = mat2(cos(yaw), -sin(yaw), sin(yaw), cos(yaw)) * q.xz;
+        q.yz = mat2(cos(pitch), sin(pitch), -sin(pitch), cos(pitch)) * q.yz;
+        p = q + uHeadPivot;
+      } else if (flow < -9.5) {
+        // Coherent surface currents, like the surrounding waves; never dissolve the anatomy.
+        float current = sin(p.y * 8.0 + p.x * 3.2 - uTime * 1.3);
+        float breath = sin(uTime * 1.35) * 0.012;
+        p.z += (current * 0.012 + breath) * uLivingRig.w;
+        p.x += sin(p.y * 5.0 - uTime * 0.8) * 0.009 * uLivingRig.w;
+        if (flow < -12.5) p.z += sin(uTime * 0.65 + p.y * 2.0) * 0.026 * uLivingRig.w;
+        if (flow < -10.5 && flow > -12.5) p.y += sin(uTime * 0.9 + p.x * 1.5) * 0.012 * uLivingRig.w;
+      }
+    } else if (uLivingRig.x > 0.5 && vPortraitColor.a > 0.5) {
+      if (flow > -0.5 && flow < 0.2) {
+        // Head turns around the neck, independently of the rooted breast.
+        float neckWeight = smoothstep(-1.25, -0.5, p.y);
+        vec3 q = p - vec3(0.0, -0.85, 0.0);
+        float yaw = uLivingRig.y * neckWeight;
+        float pitch = uLivingRig.z * neckWeight;
+        q.xz = mat2(cos(yaw), -sin(yaw), sin(yaw), cos(yaw)) * q.xz;
+        q.yz = mat2(cos(pitch), sin(pitch), -sin(pitch), cos(pitch)) * q.yz;
+        p = q + vec3(0.0, -0.85, 0.0);
+      } else if (flow < -0.5) {
+        float breath = sin(uTime * 1.4) * 0.025 * uLivingRig.w;
+        if (flow > -1.5) {
+          p.x *= 1.0 + breath;
+          p.z += breath * smoothstep(-3.5, -1.2, p.y);
+        } else {
+          float side = flow > -2.5 ? -1.0 : 1.0;
+          vec2 shoulder = vec2(side * 0.55, -1.22);
+          vec2 q = p.xy - shoulder;
+          float settle = (sin(uTime * 1.1 + side * 0.7) * 0.065
+            + sin(uTime * 0.37) * 0.025) * uLivingRig.w * side;
+          p.xy = mat2(cos(settle), sin(settle), -sin(settle), cos(settle)) * q + shoulder;
+          p.z += sin(uTime * 1.1 + side) * 0.04 * uLivingRig.w;
+        }
+      }
+    }
     float size = mix(aSize, bSize, m);
     float t = uTime;
     if (flow > 0.8 && flow < 1.5) {
@@ -135,7 +195,7 @@ export const particleVertexShader = `
       float listeningWave = sin(t * 2.2 - p.y * 5.0 + aSeed * 5.0);
       p.z += listeningWave * 0.012 * uListen * uMotion;
     }
-    if (uGalaxy > 0.5) {
+    if (uGalaxy > 0.5 && vPortraitColor.a < 0.5) {
       float crown = smoothstep(1.05, 1.75, p.y);
       float side = smoothstep(0.7, 1.45, abs(p.x));
       float edge = max(crown, side);
@@ -173,6 +233,7 @@ export const particleVertexShader = `
 
 export const particleFragmentShader = `
   varying vec4 vPortraitColor;
+  uniform float uPortraitExposure;
   uniform vec3 uColor;
   uniform vec3 uGold;
   uniform vec3 uAccent;
@@ -188,6 +249,7 @@ export const particleFragmentShader = `
   uniform float uGalaxy;
   uniform float uGalaxyBust;
   uniform float uLattice;
+  uniform float uSampleEnergy;
   varying float vGold;
   varying float vLight;
   varying float vFlow;
@@ -248,7 +310,11 @@ export const particleFragmentShader = `
     // RFC-0195: keep edge contrast — a white-hot additive core must not blow
     // the silhouette into a slab even when glow/bloom are high.
     float coreHot = core * (0.18 + hot * 0.42) * mix(1.0, 0.62, smoothstep(1.15, 1.9, vLight) * uGlow);
-    color = mix(color + vec3(coreHot), vPortraitColor.rgb * 1.5, vPortraitColor.a);
+    color = mix(color + vec3(coreHot), vPortraitColor.rgb * 1.5 * uPortraitExposure, vPortraitColor.a);
+    // #541 halved the additive draw budget (82000 → 42000). Points still blend
+    // ONE, ONE, so that cut read as a ~50% dark veil. Restore the pre-cut
+    // energy on the samples that are still drawn. Do not raise the draw count.
+    color *= uSampleEnergy;
     gl_FragColor = vec4(color, alpha);
   }
 `
@@ -487,9 +553,9 @@ export function createMorphablePresenceSystem(
   // The flowing environment stays intact but no longer outnumbers the bust.
   // Galaxy stars are a separate layer (presenceBudgets) and do not reduce these.
   const maxDensity = THREE.MathUtils.clamp(qualityCeiling, 0.01, 1.15)
-  // An airy 48k ceiling keeps facial landmarks crisp while avoiding the
-  // 94k-point rebuild hitch that made persona changes feel frozen.
-  const figureBudget = Math.round(42000 * maxDensity)
+  // #541 draw ceiling. Keeps facial landmarks crisp and avoids the ~94k
+  // rebuild hitch. Brightness is restored separately via FIGURE_SAMPLE_ENERGY.
+  const figureBudget = Math.round(FIGURE_DRAW_SCALE * maxDensity)
   const fieldBudget = Math.round(15000 * maxDensity)
   let qualityDensity = THREE.MathUtils.clamp(density, Math.min(0.35, maxDensity), maxDensity)
   let shape = resolvePresenceShape(initialShapeId)
@@ -526,6 +592,8 @@ export function createMorphablePresenceSystem(
   let pendingFigureRestore = false
   let restoreFreeOnArrive = false
   const uniforms = material.uniforms
+  uniforms.uSampleEnergy = uniforms.uSampleEnergy ?? { value: FIGURE_SAMPLE_ENERGY }
+  uniforms.uSampleEnergy.value = FIGURE_SAMPLE_ENERGY
   uniforms.uMorph = uniforms.uMorph ?? { value: REST_TIGHTNESS }
   uniforms.uMorph.value = REST_TIGHTNESS
   uniforms.uRestTightness = uniforms.uRestTightness ?? { value: REST_TIGHTNESS }

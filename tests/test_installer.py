@@ -5,6 +5,7 @@ import importlib.util
 from types import SimpleNamespace
 import json
 import re
+import struct
 import tomllib
 import sys
 
@@ -179,8 +180,8 @@ def test_jarvis_iss_wiring():
     assert "-InstallerDir" in text
     assert "-AppRoot" in text
     assert "force-stop-jarvis.ps1" in text
-    assert "Start Jarvis" in text
-    assert "Stop Jarvis" in text
+    assert "Start ANZU" in text
+    assert "Stop ANZU" in text
     assert "dl_kokoro" in text
     assert "dl_personavoices" in text
     assert "dl_whisper" in text
@@ -229,7 +230,7 @@ def test_startup_does_not_kill_its_launcher_before_backend_is_ready():
     start = _read(REPO_ROOT / "start-jarvis.ps1")
     stop = _read(INSTALLER_DIR / "force-stop-jarvis.ps1")
     assert "Local\\JarvisStartup" in start
-    assert "if ($portOccupied)" in start
+    assert "if ($portOccupied -or $forceRestart)" in start
     assert "-StartupCleanup" in start
     assert "Release-StartupLock" in start
     assert "if ($StartupCleanup -and ([string]$Proc.CommandLine) -match 'start-jarvis\\.ps1')" in stop
@@ -269,9 +270,9 @@ def test_existing_install_upgrade_and_removal_choices_are_wired():
     lower = text.lower()
     assert "detectexistinginstallation" in lower
     assert "comparepackedversion" in lower
-    assert "existing jarvis installation found" in lower
-    assert "upgrade to jarvis" in lower
-    assert "reinstall jarvis" in lower
+    assert "existing anzu installation found" in lower
+    assert "upgrade to anzu" in lower
+    assert "reinstall anzu" in lower
     assert "semi-clean reinstall" in lower
     assert "clean reinstall" in lower
     assert "reset-user-data.ps1" in lower
@@ -292,9 +293,26 @@ def test_installer_and_desktop_versions_match():
         r'__version__ = "([^"]+)"',
         _read(REPO_ROOT / "backend" / "app" / "__init__.py"),
     ).group(1)
+    package = json.loads(_read(REPO_ROOT / "frontend" / "package.json"))
+    lock = json.loads(_read(REPO_ROOT / "frontend" / "package-lock.json"))
+    cargo_lock = _read(REPO_ROOT / "frontend" / "src-tauri" / "Cargo.lock")
+    gradle = _read(REPO_ROOT / "android" / "app" / "build.gradle.kts")
+    assert installer_version == "1.7.0-beta"
     assert installer_version == backend
     assert cargo["package"]["version"] == installer_version
     assert tauri["version"] == installer_version
+    assert package["version"] == installer_version
+    assert lock["version"] == installer_version
+    assert lock["packages"][""]["version"] == installer_version
+    assert f'name = "jarvis"\nversion = "{installer_version}"' in cargo_lock
+    assert f'versionName = "{installer_version}"' in gradle
+    # Windows VERSIONINFO cannot carry a semver pre-release tag.
+    assert "VersionInfoVersion={#MyAppVersion}.0" not in iss_text
+    assert "VersionInfoVersion={#MyAppVersionCore}.0" in iss_text
+    assert "MyAppVersionCore Copy(MyAppVersion, 1, Pos(\"-\" , MyAppVersion + \"-\") - 1)" in iss_text or (
+        "MyAppVersionCore" in iss_text and 'Pos("-"' in iss_text
+    )
+    assert "function StripPreRelease" in iss_text
 
 
 def test_reset_user_data_script_exists():
@@ -309,7 +327,7 @@ def test_reset_user_data_script_exists():
 def test_build_script_invokes_iscc():
     text = _read(BUILD_SCRIPT)
     assert "iscc" in text.lower()
-    assert "JarvisSetup.exe" in text
+    assert 'Join-Path $OutDir "AnzuSetup.exe"' in text
     lower = text.lower()
     assert "localappdata" in lower or r"programs\inno setup 6" in lower
     assert "build-license-manager.ps1" in text
@@ -347,10 +365,118 @@ def test_inno_excludes_nested_jarvis_copies_and_releases():
     assert "*\\Jarvis\\**" in iss
 
 
+def test_installer_bundles_qwen35_2b_front_model():
+    """Fresh installs ship the warm front lane next to the Ornith bootstrap GGUF."""
+    from app.inference.profiles import PROFILES
+
+    profile = PROFILES["front_2b"]
+    iss = _read(ISS)
+    payload = f"payload\\models\\{profile.repo_dir}\\{profile.filename}"
+    dest = '{app}\\models\\' + profile.repo_dir
+    source = next(
+        line
+        for line in iss.splitlines()
+        if line.strip().startswith("Source:") and profile.filename in line and "Qwen3.5-2B-GGUF" in line
+    )
+    assert payload in source
+    assert f'DestDir: "{dest}"' in source
+    assert "ignoreversion" in source
+    assert "deleteafterinstall" not in source.lower()
+    front_block = iss.split("#ifndef SkipFrontModel", 1)[1].split("#endif", 1)[0]
+    assert payload in front_block
+    assert dest in front_block
+    bootstrap_line = next(
+        line for line in iss.splitlines() if "Ornith-1.5-9B-Q4_K_M.gguf" in line and line.strip().startswith("Source:")
+    )
+    assert "Flags: ignoreversion" in bootstrap_line
+    assert iss.index("#ifndef SkipBootstrapModel") < iss.index("#ifndef SkipFrontModel")
+    assert "semi-clean reinstall" in iss.lower()
+    reset = _read(INSTALLER_DIR / "reset-user-data.ps1").lower()
+    assert "models/" in reset
+    assert "qwen3.5-2b" not in reset
+
+    build = _read(BUILD_SCRIPT)
+    assert "stage-front-model.ps1" in build
+    assert build.index("stage-bootstrap-model.ps1") < build.index("stage-front-model.ps1")
+    assert "/DSkipFrontModel=1" in build
+    assert "Front model payload not ready" in build
+    assert "Includes: Qwen3.5-2B Q4_K_M front-lane weights" in build
+    reject = build.index("Release cuts cannot use -SkipFrontModel")
+    window = build[max(0, reject - 250) : reject]
+    assert "$Release" in window and "$SkipFrontModel" in window
+
+    stage = _read(INSTALLER_DIR / "stage-front-model.ps1")
+    assert "unsloth/Qwen3.5-2B-GGUF" in stage
+    assert profile.filename in stage
+    assert "1280835840" in stage
+    assert "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223" in stage
+    assert "JARVIS_FRONT_2B_GGUF" in stage
+    assert r"models\Qwen3.5-2B-GGUF\Qwen3.5-2B-Q4_K_M.gguf" in stage
+    assert ".jarvis_front_2b_verified" in stage
+    fast_path = stage.split("Test-Path -LiteralPath $Marker))", 1)[1].split("exit 0", 1)[0]
+    assert "Get-FileHash" not in fast_path
+    assert "$ExpectedSha" in fast_path
+    assert "SHA-256" in stage
+
+    bootstrap = _read(BOOTSTRAP)
+    body = bootstrap.split("function Ensure-Front2bGguf", 1)[1].split("function Ensure-DefaultModels", 1)[0]
+    assert r"models\Qwen3.5-2B-GGUF" in body
+    assert profile.filename in body
+    assert body.index("Write-Skip") < body.index("Invoke-HfDownload")
+    assert "Ensure-Front2bGguf -VenvPython $VenvPython" in bootstrap
+    assert bootstrap.index("Ensure-BootstrapGguf -VenvPython $VenvPython") < bootstrap.index(
+        "Ensure-Front2bGguf -VenvPython $VenvPython"
+    )
+
+    readme = _read(README).lower()
+    assert "qwen3.5-2b" in readme
+    assert "models\\qwen3.5-2b-gguf" in readme
+    assert "skipfrontmodel" in readme
+    assert "warm front" in readme or "front model" in readme
+
+
+def test_customer_deliverables_publish_to_gitignored_release_dir():
+    """Every installer build copies the customer set into <repo>/release/."""
+    gitignore = _read(REPO_ROOT / ".gitignore")
+    assert "\nrelease/\n" in f"\n{gitignore}\n"
+    build = _read(BUILD_SCRIPT)
+    stage = _read(INSTALLER_DIR / "stage-release-folder.ps1")
+    assert "[string]$DriveReleasesPath" in build
+    assert "Publishing customer deliverables to release\\" in build
+    invoke_line = next(
+        line
+        for line in build.splitlines()
+        if "stage-release-folder.ps1" in line and line.lstrip().startswith("& powershell")
+    )
+    assert invoke_line.startswith("& powershell")
+    assert "-StageVersionedHotfix" in build
+    assert build.index("if ($Release)") < build.index("Publishing customer deliverables to release\\")
+    assert build.index("-StageVersionedHotfix") < build.index(invoke_line)
+    assert 'Join-Path $Root "release"' in stage
+    assert "[string]$DriveReleasesPath" in stage
+    assert "Customer deliverables copied from $ReleaseDir to $drive" in stage
+    assert "AnzuSetup.exe" in stage
+    assert "JarvisSetup.exe" in stage
+    assert "JarvisLicenseManager.exe" in stage
+    assert "*.jarvis-license" in stage
+    assert "*.apk" in stage
+    assert "-setup.exe" in stage
+    assert ".zip" in stage
+    assert ".tar.gz" in stage
+    readme = _read(README)
+    assert "DriveReleasesPath" in readme
+    assert "release\\" in readme
+    workflow = _read(REPO_ROOT / ".github" / "workflows" / "android-companion.yml")
+    assert "publish_customer_release.py" in workflow
+    android = _read(REPO_ROOT / "scripts" / "build_android.py")
+    assert "publish_customer_release.py" in android
+    assert "release_path" in android
+
+
 def test_readme_documents_build_oneliner():
     text = _read(README)
     assert "build-installer.ps1" in text
-    assert "JarvisSetup.exe" in text
+    assert "AnzuSetup.exe" in text
     assert "ensure-vendor-issuer.ps1" in text
     assert "Jarvis-unrestricted.jarvis-license" in text
     assert "$Release" in text or "-Release" in text
@@ -378,3 +504,208 @@ def test_optional_tauri_shell_sources():
     conf = _read(tauri_conf)
     assert "ANZU" in conf or "Jarvis" in conf
     assert "nsis" in conf.lower()
+    assert "stage-release-folder.ps1" in release_text
+    assert "release" in release_text
+
+
+def _png_size(path: Path) -> tuple[int, int]:
+    data = path.read_bytes()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n", path
+    assert data[12:16] == b"IHDR", path
+    return struct.unpack(">II", data[16:24])
+
+
+def _iss_sections(text: str) -> set[str]:
+    return set(re.findall(r"(?m)^\[([^\]]+)\]\s*$", text))
+
+
+def test_select_all_checkbox_is_wired_to_existing_lists():
+    """Select all sits on every components/tasks checklist the script defines."""
+    iss = _read(ISS)
+    sections = _iss_sections(iss)
+    lists = []
+    if "Tasks" in sections:
+        lists.append("TasksList")
+    if "Components" in sections:
+        lists.append("ComponentsList")
+    assert lists, "installer should define [Tasks] and/or [Components]"
+
+    assert "Caption := 'Select all'" in iss
+    assert "TNewCheckBox" in iss
+    assert "AllowGrayed" in iss
+    assert "cbGrayed" in iss
+    assert "ItemEnabled" in iss
+    assert "ItemObject" in iss
+    assert "procedure ApplySelectAll" in iss
+    assert "procedure SelectAllClick" in iss
+    assert "WizardSilent" in iss
+
+    prepare = iss.split("procedure PrepareAnzuWizard", 1)[1].split("\nprocedure ", 1)[0]
+    assert "WizardSilent" in prepare
+    assert "ApplySelectAll" not in prepare
+    for name in lists:
+        assert f"WizardForm.{name}.OnClickCheck := @ChecklistClickCheck" in iss
+        assert f"WizardForm.{name}" in prepare or f"WizardForm.{name}" in iss
+
+
+def test_anzu_wizard_theme_assets_and_glow_timer():
+    """Dark ANZU art is generated, and the glow timer is stopped on teardown."""
+    iss = _read(ISS)
+    assets = INSTALLER_DIR / "assets"
+    script = assets / "render_wizard_assets.py"
+    assert script.is_file()
+    source = _read(script)
+    for needle in (
+        "#05070a",
+        "#67dcff",
+        "#d4a017",
+        "1100",
+        "0.85",
+        "1.2",
+        "0.65",
+        "0.72",
+        "FRAME_COUNT = 16",
+        "boot-dot-pulse",
+    ):
+        assert needle in source, needle
+
+    assert "WizardStyle=modern" in iss
+    assert "WizardSmallImageBackColor=$0A0705" in iss
+    assert "AnzuGlowIntervalMs = 69" in iss
+    assert "AnzuGlowFrames = 16" in iss
+    assert "CreateCallback(@GlowTimerProc)" in iss
+    assert "GlowCallback: LongWord" in iss
+    assert "lpTimerFunc: LongWord" in iss
+    assert "NativeInt" not in iss
+    assert "PngImage.LoadFromFile" in iss
+    assert "procedure DeinitializeSetup" in iss
+    shutdown = iss.split("procedure DeinitializeSetup", 1)[1]
+    assert "KillTimer(0, GlowTimerID)" in shutdown
+    assert "GlowTimerID := 0" in shutdown
+
+    large = (
+        (164, 314),
+        (202, 386),
+        (240, 459),
+        (269, 515),
+        (290, 556),
+        (315, 604),
+        (336, 643),
+        (403, 772),
+        (430, 824),
+    )
+    small = (58, 71, 77, 85, 97, 103, 112, 116, 124, 129, 143, 147, 159)
+    image_directive = next(line for line in iss.splitlines() if line.startswith("WizardImageFile="))
+    small_directive = next(line for line in iss.splitlines() if line.startswith("WizardSmallImageFile="))
+    for width, height in large:
+        name = f"wizard-large-{width}x{height}.png"
+        path = assets / name
+        assert path.is_file(), name
+        assert _png_size(path) == (width, height)
+        assert f"assets\\{name}" in image_directive
+    for size in small:
+        name = f"wizard-small-{size}.png"
+        path = assets / name
+        assert path.is_file(), name
+        assert _png_size(path) == (size, size)
+        assert f"assets\\{name}" in small_directive
+
+    glow_hashes = []
+    for index in range(16):
+        name = f"glow-{index:02d}.png"
+        path = assets / "glow" / name
+        assert path.is_file(), name
+        assert _png_size(path) == (192, 192)
+        assert f'Source: "assets\\glow\\{name}"' in iss
+        glow_hashes.append(path.read_bytes())
+    assert glow_hashes[0] != glow_hashes[8]
+    assert glow_hashes[0] != glow_hashes[15]
+    assert (assets / "fonts" / "AnzuWizardSans-SemiBold.ttf").is_file()
+    assert (assets / "fonts" / "OFL.txt").is_file()
+
+
+def test_app_mutex_and_close_applications_release_locked_exe():
+    """Upgrade/uninstall must see a running ANZU and stop it before touching Jarvis.exe."""
+    iss = _read(ISS)
+    assert "AppMutex=Local\\ANZU" in iss
+    assert "CloseApplications=yes" in iss
+    assert "RestartApplications=no" in iss
+    filter_line = next(line for line in iss.splitlines() if line.startswith("CloseApplicationsFilter="))
+    for name in ("Jarvis.exe", "AnzuManager.exe", "jarvis-backend.exe", "llama-server.exe"):
+        assert name in filter_line
+    assert "function InitializeUninstall: Boolean;" in iss
+    assert "procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);" in iss
+    assert "usAppMutexCheck" in iss
+    assert "usUninstall" in iss
+    assert "ReleaseAnzuFileLocks" in iss
+    assert "CheckOnly" in iss
+    assert "Sleep(1500)" in iss
+    assert "AnzuFilesStillLockedMessage" in iss
+    assert "Access denied" in iss
+    assert "[UninstallDelete]" in iss
+    assert '{app}\\desktop\\Jarvis.exe' in iss
+    assert "function PrepareToInstall(var NeedsRestart: Boolean): String;" in iss
+    prepare = iss.split("function PrepareToInstall", 1)[1].split("function ", 1)[0]
+    assert "StopJarvisProcessesForPrepare" in prepare
+    assert "AnzuFilesStillLockedMessage" in prepare
+    shell = _read(REPO_ROOT / "frontend" / "src-tauri" / "src" / "lib.rs")
+    assert "Local\\\\ANZU" in shell
+    assert "fn hold_anzu_install_mutex" in shell
+    assert "CreateMutexW" in shell
+    run = shell.split("pub fn run()", 1)[1]
+    assert run.index("hold_anzu_install_mutex()") < run.index("tauri::Builder::default()")
+
+
+def test_bgp_sponsor_credit_is_in_the_wizard_corner():
+    """Welcome and Finished share a clickable two-line Black Grid Publishing credit."""
+    iss = _read(ISS)
+    assert "PlaceSponsorLine(SponsorLine1, 'Made in the Netherlands'," in iss
+    assert "PlaceSponsorLine(SponsorLine2, 'Sponsored by Black Grid Publishing'," in iss
+    assert "#$2014" not in iss
+    assert "ShellExec('open', 'https://blackgridpublishing.com', '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode)" in iss
+    assert "crHand" in iss
+    assert "procedure SponsorCreditClick" in iss
+    assert "SponsorLogo.OnClick := @SponsorCreditClick" in iss
+    assert "Line.OnClick := @SponsorCreditClick" in iss
+    assert "SponsorLogo.Cursor := crHand" in iss
+    assert "Line.Cursor := crHand" in iss
+    assert "Line.AutoSize := False" in iss
+    assert "Line.WordWrap := False" in iss
+    assert "WizardForm.BackButton.Left - ScaleX(16)" in iss
+    assert "WizardForm.CancelButton.Top" in iss
+    assert 'Source: "assets\\sponsor\\bgp-logo-100.png"; DestDir: "{tmp}"; Flags: dontcopy' in iss
+    assert 'Source: "assets\\sponsor\\bgp-logo-150.png"; DestDir: "{tmp}"; Flags: dontcopy' in iss
+    for line in iss.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("Source:") and "Logo_black.png" in stripped and "Excludes:" not in stripped:
+            raise AssertionError("full-size Logo_black.png must not be a Setup source")
+    exclude = next(line for line in iss.splitlines() if "Excludes:" in line and "Logo_black.png" in line)
+    assert "Logo_white.png" in exclude
+
+    prepare = iss.split("procedure PrepareAnzuWizard", 1)[1].split("\nprocedure ", 1)[0]
+    assert prepare.index("if WizardSilent then") < prepare.index("PlaceSponsorCredit")
+
+    assets = INSTALLER_DIR / "assets" / "sponsor"
+    logo_100 = assets / "bgp-logo-100.png"
+    logo_150 = assets / "bgp-logo-150.png"
+    assert _png_size(logo_100) == (28, 28)
+    assert _png_size(logo_150) == (42, 42)
+    assert 400 < logo_100.stat().st_size < 65536
+    assert 400 < logo_150.stat().st_size < 65536
+    assert not (assets / "Logo_black.png").is_file()
+    assert not (assets / "Logo_white.png").is_file()
+
+    script = _read(INSTALLER_DIR / "assets" / "render_wizard_assets.py")
+    assert '"Made in the Netherlands"' in script
+    assert '"Sponsored by Black Grid Publishing"' in script
+    assert "\\u2014" not in script
+    assert '"https://blackgridpublishing.com"' in script
+    assert "LOGO_100 = 28" in script
+    assert "LOGO_150 = 42" in script
+    assert "SPONSOR_GAP_BEFORE_BACK = 16" in script
+
+    build = _read(BUILD_SCRIPT)
+    assert "bgp-logo-100.png" in build
+    assert "bgp-logo-150.png" in build
+    assert "Sponsor logo missing" in build
+    assert "Full-size" in build

@@ -58,7 +58,10 @@ def validate_typed_text(
         if pattern.search(text):
             return TypedTextValidation(False, reason=f"typed text matches forbidden pattern {pattern.pattern}")
     # Reject pure coordinate pairs that models sometimes emit instead of text.
-    if re.fullmatch(r"\s*\d{1,5}\s*,\s*\d{1,5}\s*", text):
+    coordinates = text.split(",", 2)
+    if len(coordinates) == 2 and all(
+        1 <= len(part) <= 5 and part.isdecimal() for part in (value.strip() for value in coordinates)
+    ):
         return TypedTextValidation(False, reason="typed text looks like coordinates")
     return TypedTextValidation(True, text=text)
 

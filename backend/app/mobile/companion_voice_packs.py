@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 from pathlib import Path
 from typing import Any, Literal
@@ -189,9 +190,17 @@ _AUTO_DOWNLOAD_HARD_CAP_BYTES = 500_000_000
 
 
 def voice_pack_cache_dir() -> Path:
-    path = data_dir() / "companion-voice-packs"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    from ..inference.lmstudio_catalog import resolved_cache_dir
+
+    local = data_dir() / "companion-voice-packs"
+    dest = resolved_cache_dir(
+        "companion-voice-packs",
+        local=local,
+        markers=tuple(str(pack["id"]) for pack in COMPANION_VOICE_PACK_CATALOG),
+        need_bytes=512 * 1024**2,
+    )
+    dest.mkdir(parents=True, exist_ok=True)
+    return dest
 
 
 def voice_pack_by_id(pack_id: str) -> dict[str, Any] | None:
@@ -252,17 +261,46 @@ def validate_catalog_urls() -> None:
                 raise ValueError(f"Voice pack {pack.get('id')} artifact {art.get('filename')} missing real sha256")
 
 
+def _verified_marker_path(path: Path) -> Path:
+    return path.with_suffix(path.suffix + ".verified")
+
+
+def _write_verified_marker(path: Path, digest: str) -> None:
+    marker = _verified_marker_path(path)
+    try:
+        marker.write_text(
+            json.dumps({"sha256": digest.lower(), "size_bytes": path.stat().st_size}),
+            encoding="utf-8",
+        )
+    except OSError:
+        log.debug("Could not write voice-pack verified marker for %s", path, exc_info=True)
+
+
+def _marker_matches(path: Path, expected: str) -> bool:
+    marker = _verified_marker_path(path)
+    if not marker.is_file():
+        return False
+    try:
+        payload = json.loads(marker.read_text(encoding="utf-8"))
+        if str(payload.get("sha256") or "").lower() != expected.lower():
+            return False
+        return int(payload.get("size_bytes") or -1) == path.stat().st_size
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return False
+
+
 def _artifact_ready(pack: dict[str, Any], artifact: dict[str, Any]) -> bool:
+    # Hot-path readiness: size + sidecar only (never re-hash multi-GB artifacts on poll).
     path = artifact_cache_path(pack, artifact)
     if not path.is_file() or path.stat().st_size <= 0:
         return False
     expected = (artifact.get("sha256") or "").lower()
     if not expected or set(expected) == {"0"}:
         return False
-    try:
-        return _sha256_file(path).lower() == expected
-    except OSError:
+    expected_size = int(artifact.get("size_bytes") or 0)
+    if expected_size > 0 and path.stat().st_size != expected_size:
         return False
+    return _marker_matches(path, expected)
 
 
 def _cache_ready(pack: dict[str, Any]) -> bool:
@@ -368,7 +406,7 @@ def resolve_voice_pack_artifact(pack_id: str, filename: str | None = None) -> Pa
     return path
 
 
-async def _download_artifact(client: httpx.AsyncClient, pack: dict[str, Any], artifact: dict[str, Any]) -> None:
+async def _download_artifact(pack: dict[str, Any], artifact: dict[str, Any]) -> None:
     target = artifact_cache_path(pack, artifact)
     partial = artifact_partial_path(pack, artifact)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -378,7 +416,14 @@ async def _download_artifact(client: httpx.AsyncClient, pack: dict[str, Any], ar
     resume_at = partial.stat().st_size if partial.is_file() else 0
     if resume_at > 0:
         headers["Range"] = f"bytes={resume_at}-"
-    async with client.stream("GET", artifact["url"], headers=headers) as response:
+    from ..policy.network_http import gated_stream
+
+    async with gated_stream(
+        artifact["url"],
+        tool="web_fetch",
+        timeout=httpx.Timeout(30.0, read=300.0),
+        headers=headers,
+    ) as response:
         if response.status_code not in {200, 206}:
             raise RuntimeError(f"Download failed with status {response.status_code} for {artifact['filename']}")
         mode = "ab" if resume_at > 0 and response.status_code == 206 else "wb"
@@ -390,11 +435,28 @@ async def _download_artifact(client: httpx.AsyncClient, pack: dict[str, Any], ar
                 handle.write(chunk)
                 resume_at += len(chunk)
                 _CACHE["bytes_done"] = int(_CACHE.get("bytes_done", 0)) + len(chunk)
-    digest = _sha256_file(partial).lower()
-    if digest != artifact["sha256"].lower():
+                await asyncio.sleep(0)
+    expected = str(artifact["sha256"]).lower()
+
+    def _verify() -> bool:
+        digest = _sha256_file(partial).lower()
+        if digest != expected:
+            return False
+        _write_verified_marker(partial, digest)
+        return True
+
+    ok = await asyncio.to_thread(_verify)
+    if not ok:
         partial.unlink(missing_ok=True)
+        _verified_marker_path(partial).unlink(missing_ok=True)
         raise RuntimeError(f"Downloaded {artifact['filename']} failed SHA-256 verification")
     partial.replace(target)
+    partial_marker = _verified_marker_path(partial)
+    final_marker = _verified_marker_path(target)
+    if partial_marker.is_file():
+        partial_marker.replace(final_marker)
+    else:
+        _write_verified_marker(target, expected)
 
 
 async def _download_recommended_voice_packs() -> None:
@@ -407,28 +469,27 @@ async def _download_recommended_voice_packs() -> None:
             last_error=f"Recommended voice packs ({combined} bytes) exceed auto-download hard cap",
         )
         return
-    async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0), follow_redirects=True) as client:
-        for pack in packs:
-            if _cache_ready(pack):
-                continue
-            size_bytes = int(pack["size_bytes"])
-            _CACHE.update(
-                state="downloading",
-                pack_id=pack["id"],
-                bytes_done=0,
-                size_bytes=size_bytes,
-                last_error="",
-            )
-            try:
-                for art in pack_artifacts(pack):
-                    await _download_artifact(client, pack, art)
-                if not _cache_ready(pack):
-                    raise RuntimeError("Voice pack incomplete after download")
-                _CACHE.update(state="ready", bytes_done=size_bytes, last_error="")
-            except Exception as exc:
-                log.warning("Companion voice pack cache download failed for %s: %s", pack["id"], exc)
-                _CACHE.update(state="error", pack_id=pack["id"], last_error=str(exc)[:500])
-                return
+    for pack in packs:
+        if _cache_ready(pack):
+            continue
+        size_bytes = int(pack["size_bytes"])
+        _CACHE.update(
+            state="downloading",
+            pack_id=pack["id"],
+            bytes_done=0,
+            size_bytes=size_bytes,
+            last_error="",
+        )
+        try:
+            for art in pack_artifacts(pack):
+                await _download_artifact(pack, art)
+            if not _cache_ready(pack):
+                raise RuntimeError("Voice pack incomplete after download")
+            _CACHE.update(state="ready", bytes_done=size_bytes, last_error="")
+        except Exception as exc:
+            log.warning("Companion voice pack cache download failed for %s: %s", pack["id"], exc)
+            _CACHE.update(state="error", pack_id=pack["id"], last_error=str(exc)[:500])
+            return
 
 
 async def ensure_recommended_voice_pack_cache() -> None:

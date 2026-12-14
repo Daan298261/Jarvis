@@ -34,6 +34,7 @@ param(
 $ErrorActionPreference = "Continue"
 
 $JarvisBackendPorts = @(4780, 4781)
+if (-not $PreserveManager) { $JarvisBackendPorts += 4782 }
 
 $targets = @()
 if ($InstallRoots -and $InstallRoots.Count -gt 0) {
@@ -65,7 +66,6 @@ function Add-AncestorPids([int]$StartPid) {
     $current = $StartPid
     $guard = 0
     while ($current -gt 0 -and $guard -lt 32) {
-        [void]$script:ProtectedPids.Add($current)
         $row = $null
         try {
             $row = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$current" -ErrorAction SilentlyContinue |
@@ -77,7 +77,17 @@ function Add-AncestorPids([int]$StartPid) {
                     Select-Object -First 1
             } catch { }
         }
-        if (-not $row) { break }
+        if (-not $row) {
+            [void]$script:ProtectedPids.Add($current)
+            break
+        }
+        # Setup can be launched by ANZU itself. Killing that parent with
+        # Stop-Process does not terminate Setup, so do not exempt its mutex owner.
+        $anzuParent = ([string]$row.Name) -match '^(anzu|anzumanager|jarvis|jarvis-backend|anzu-backend)(\.exe)?$' -or
+            ([string]$row.CommandLine) -match 'uvicorn\s+app\.(manager\.main|main):app'
+        if ($current -eq $StartPid -or -not $anzuParent) {
+            [void]$script:ProtectedPids.Add($current)
+        }
         $parentId = 0
         try { $parentId = [int]$row.ParentProcessId } catch { break }
         if ($parentId -le 0 -or $script:ProtectedPids.Contains($parentId)) { break }
@@ -127,7 +137,7 @@ function Invoke-ForceStopSingleRoot {
             if ($script:ProtectedPids.Contains($procId)) { return $true }
         } catch { }
         $leaf = Get-ProcessNameLeaf ([string]$Proc.Name)
-        if ($leaf -eq "jarvissetup") { return $true }
+        if ($leaf -in @('jarvissetup', 'anzusetup')) { return $true }
         $cmd = [string]$Proc.CommandLine
         if ($cmd -match 'force-stop-jarvis\.ps1') { return $true }
         if ($cmd -match 'clean-reinstall-jarvis\.ps1') { return $true }
@@ -157,8 +167,29 @@ function Invoke-ForceStopSingleRoot {
         return $false
     }
 
-    function Register-JarvisPythonPid([int]$Pid) {
-        if ($Pid -gt 0) { [void]$script:JarvisPythonPids.Add($Pid) }
+    function Register-JarvisPythonPid([int]$ProcessId) {
+        # Do not name this parameter $Pid — PowerShell reserves that automatic variable.
+        if ($ProcessId -gt 0) { [void]$script:JarvisPythonPids.Add($ProcessId) }
+    }
+
+    function Register-RecordedJarvisPids {
+        param([string]$RootNorm)
+        # data/jarvis.pids is written by start-jarvis.ps1. Elevated backends often
+        # hide CommandLine/ExecutablePath from a non-elevated WMI scan, so the
+        # recorded PID is the durable identity for port-4780 owners.
+        $pidFile = Join-Path $RootNorm "data\jarvis.pids"
+        if (-not (Test-Path -LiteralPath $pidFile)) { return }
+        try {
+            foreach ($line in @(Get-Content -LiteralPath $pidFile -ErrorAction Stop)) {
+                $token = ([string]$line).Trim()
+                if ($token -match '^\d+$') {
+                    Register-JarvisPythonPid ([int]$token)
+                    Write-StopLog ("recorded-jarvis-pid PID={0} from jarvis.pids" -f $token)
+                }
+            }
+        } catch {
+            Write-StopLog ("recorded-jarvis-pid read-failed error={0}" -f $_.Exception.Message)
+        }
     }
 
     function Test-IsJarvisUvicornBackend {
@@ -168,6 +199,30 @@ function Invoke-ForceStopSingleRoot {
         $cmd = [string]$Proc.CommandLine
         if ($cmd -match 'uvicorn\s+app\.main:app') { return $true }
         if ($cmd -match '-m\s+uvicorn' -and $cmd -match 'app\.main:app') { return $true }
+        try {
+            if ($script:JarvisPythonPids.Contains([int]$Proc.ProcessId)) { return $true }
+        } catch { }
+        return $false
+    }
+
+    function Test-IsBlankElevatedPortOwner {
+        # Non-elevated WMI often returns empty CommandLine + ExecutablePath for an
+        # elevated python listener. Treat that port owner as Jarvis identity so
+        # force-stop can kill it (elevated) or attempt kill instead of stranger-bail.
+        param($Proc, [array]$Bindings)
+        $leaf = Get-ProcessNameLeaf ([string]$Proc.Name)
+        if ($leaf -notmatch '^(python|pythonw)$') { return $false }
+        $cmd = [string]$Proc.CommandLine
+        $exePath = Get-ProcExecutablePath $Proc
+        if ($cmd -or $exePath) { return $false }
+        $procId = 0
+        try { $procId = [int]$Proc.ProcessId } catch { return $false }
+        if ($procId -le 0) { return $false }
+        foreach ($b in $Bindings) {
+            if ([int]$b.Pid -eq $procId -and [string]$b.State -in @('Listen', 'CloseWait')) {
+                return $true
+            }
+        }
         return $false
     }
 
@@ -268,14 +323,21 @@ function Invoke-ForceStopSingleRoot {
     }
 
     function Test-IsJarvisIdentityProcess {
-        param($Proc, [string]$RootNorm)
+        param($Proc, [string]$RootNorm, [array]$Bindings = @())
         if (Test-IsProtectedInstallerProcess $Proc) { return $false }
+        $leaf = Get-ProcessNameLeaf ([string]$Proc.Name)
+        $isManager = ($leaf -eq 'anzumanager') -or (([string]$Proc.CommandLine) -match 'uvicorn\s+app\.manager\.main:app')
+        if ($PreserveManager -and $isManager) { return $false }
+        # Branded images and the manager module identify ANZU even when launched
+        # from a second install or with a shared/elevated Python interpreter.
+        if ($isManager -or $leaf -in @('anzu', 'jarvis', 'jarvis-backend', 'anzu-backend')) { return $true }
         # A startup cleanup must never terminate a second launcher while it is
         # starting the backend. Full installer/uninstall stops still kill it.
         if ($StartupCleanup -and ([string]$Proc.CommandLine) -match 'start-jarvis\.ps1') { return $false }
         if (Test-ProcessUnderInstall $Proc $RootNorm) { return $true }
         if (Test-IsJarvisUvicornBackend $Proc) { return $true }
         if (Test-IsJarvisMobileGateway $Proc) { return $true }
+        if (Test-IsBlankElevatedPortOwner $Proc $Bindings) { return $true }
         if (Test-IsJarvisTrayProcess $Proc) { return $true }
         if (Test-IsJarvisStartScriptProcess $Proc) { return $true }
         if (Test-IsJarvisLlamaServer $Proc $RootNorm) { return $true }
@@ -403,7 +465,7 @@ function Invoke-ForceStopSingleRoot {
             if (-not $owner) {
                 continue
             }
-            if (Test-IsJarvisIdentityProcess $owner $RootNorm) {
+            if (Test-IsJarvisIdentityProcess $owner $RootNorm $Bindings) {
                 continue
             }
             $StrangerFound.Value = $true
@@ -427,12 +489,18 @@ function Invoke-ForceStopSingleRoot {
             return @()
         }
 
+        Register-RecordedJarvisPids $RootNorm
         Refresh-JarvisPythonPidSet $procs $RootNorm
+
+        $bindings = Get-PortBindings ([ref]$TcpLookupFailed)
+        if ($TcpLookupFailed.Value) {
+            Write-StopLog "tcp-lookup-failed: Get-NetTCPConnection and netstat both failed"
+        }
 
         $killMap = @{}
         foreach ($proc in $procs) {
             try {
-                if (Test-IsJarvisIdentityProcess $proc $RootNorm) {
+                if (Test-IsJarvisIdentityProcess $proc $RootNorm $bindings) {
                     $killMap[[int]$proc.ProcessId] = $proc
                 }
             } catch {
@@ -440,10 +508,21 @@ function Invoke-ForceStopSingleRoot {
             }
         }
 
-        $bindings = Get-PortBindings ([ref]$TcpLookupFailed)
-        if ($TcpLookupFailed.Value) {
-            Write-StopLog "tcp-lookup-failed: Get-NetTCPConnection and netstat both failed"
-        }
+        # Capture the complete owned process tree before stopping its parents.
+        # This includes WebView2 and subprocess workers whose command lines do
+        # not carry an install path. Never select an unrelated browser/runtime
+        # merely by its executable name, and never select Setup's ancestors.
+        do {
+            $addedChild = $false
+            foreach ($proc in $procs) {
+                $childId = [int]$proc.ProcessId
+                if ($killMap.ContainsKey($childId) -or (Test-IsProtectedInstallerProcess $proc)) { continue }
+                if ($killMap.ContainsKey([int]$proc.ParentProcessId)) {
+                    $killMap[$childId] = $proc
+                    $addedChild = $true
+                }
+            }
+        } while ($addedChild)
 
         $stranger = $false
         Test-JarvisOwnsPortBlocking $bindings $procs $RootNorm ([ref]$stranger)
@@ -457,7 +536,7 @@ function Invoke-ForceStopSingleRoot {
             if ($b.Pid -le 0) { continue }
             $owner = Get-ProcessByIdFromList $b.Pid $procs
             if (-not $owner) { continue }
-            if (-not (Test-IsJarvisIdentityProcess $owner $RootNorm)) { continue }
+            if (-not (Test-IsJarvisIdentityProcess $owner $RootNorm $bindings)) { continue }
             $reason = "port-$($b.Port)"
             if ([string]$b.State -eq 'CloseWait') { $reason = "close-wait" }
             if ($b.Port -eq 4780 -and -not $healthLogged) {
@@ -483,7 +562,7 @@ function Invoke-ForceStopSingleRoot {
             if ([string]$b.State -notin @('Listen', 'CloseWait')) { continue }
             $owner = Get-ProcessByIdFromList $b.Pid $Procs
             if (-not $owner) { continue }
-            if (Test-IsJarvisIdentityProcess $owner $RootNorm) {
+            if (Test-IsJarvisIdentityProcess $owner $RootNorm $bindings) {
                 $blocked = $true
                 Write-StopLog ("post-kill-tcp-recheck jarvis-still-owns port={0} PID={1} state={2}" -f $b.Port, $b.Pid, $b.State)
                 continue
@@ -499,13 +578,18 @@ function Invoke-ForceStopSingleRoot {
             [array]$Procs,
             [string]$RootNorm
         )
-        foreach ($p in $Procs) {
+        # Stop watchdogs/launchers before backends so they cannot respawn them.
+        $ordered = $Procs | Sort-Object @{Expression={
+            if (([string]$_.Name) -match '^AnzuManager(\.exe)?$' -or ([string]$_.CommandLine) -match 'app\.manager\.main:app|start-jarvis\.ps1|jarvis-tray\.ps1') { 0 } else { 1 }
+        }}
+        foreach ($p in $ordered) {
             $procId = 0
             $pname = [string]$p.Name
             try { $procId = [int]$p.ProcessId } catch { }
             if ($procId -le 0) { continue }
             if ($script:ProtectedPids.Contains($procId)) { continue }
             $reason = Get-KillReasonForProcess $p $RootNorm
+            Write-StopLog ("identified PID={0} parent={1} name={2} executable={3} reason={4}" -f $procId, $p.ParentProcessId, $pname, (Get-ProcExecutablePath $p), $reason)
             try {
                 Stop-Process -Id $procId -Force -ErrorAction Stop
                 Write-StopLog "force-kill PID=$procId name=$pname reason=$reason"
@@ -531,7 +615,7 @@ function Invoke-ForceStopSingleRoot {
             if ($IncludeTray) { $politeArgs += "-IncludeTray" }
             $polite = Start-Process -FilePath "powershell.exe" -ArgumentList $politeArgs -WorkingDirectory $Root -PassThru -WindowStyle Hidden
             $politeWait = [Math]::Min(15, $MaxWaitSeconds)
-            $polite.WaitForExit($politeWait * 1000)
+            $null = $polite.WaitForExit($politeWait * 1000)
             if (-not $polite.HasExited) {
                 Write-StopLog "polite stop-jarvis.ps1 still running after ${politeWait}s; continuing to force phase"
                 try { Stop-Process -Id $polite.Id -Force -ErrorAction SilentlyContinue } catch { }

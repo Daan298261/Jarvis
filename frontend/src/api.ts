@@ -227,6 +227,7 @@ export type TaskExternalWait = {
 } | null
 
 export type TaskObservability = {
+  prompt_steps?: Task["prompt_steps"]
   task_id?: string
   execution_phase?: string
   current_activity?: string
@@ -265,6 +266,7 @@ export type Task = {
   exposed_tools?: string[]
   allowed_tools?: string[]
   acceptance_criteria?: string
+  prompt_steps?: { ordinal: number; kind: string; prompt: string; status: string; result: string }[]
   current_action: string
   /** Prefer over `current_action` for owner-facing activity lines (RFC-0026). */
   current_activity?: string
@@ -690,6 +692,7 @@ export type RuntimeProfile = {
   specialization_tags: string[]
   is_local: boolean
   description: string
+  gguf_path?: string
 }
 
 export type RuntimeProfileIn = {
@@ -971,6 +974,16 @@ export async function selectLmStudioProfile(profileId: string): Promise<RuntimeP
   )
 }
 
+export async function selectDiscoveredGguf(path: string): Promise<RuntimeProfile & { load?: Record<string, unknown> }> {
+  return api<RuntimeProfile & { load?: Record<string, unknown> }>(
+    "/api/lmstudio/discovery/select",
+    {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    },
+  )
+}
+
 export type RuntimeActivateResponse = {
   ok: boolean
   profile: RuntimeProfile
@@ -1187,6 +1200,10 @@ export async function installHexStrikeDependencies(tool?: string): Promise<{
 
 export async function listHexStrikeScopes(): Promise<{ scopes: HexStrikeScope[] }> {
   return api<{ scopes: HexStrikeScope[] }>("/api/hexstrike/scopes")
+}
+
+export async function ensureDefaultLanScope(): Promise<HexStrikeScope> {
+  return api<HexStrikeScope>("/api/hexstrike/scopes/default-lan", { method: "POST" })
 }
 
 export async function upsertHexStrikeScope(
@@ -4266,7 +4283,19 @@ export type CodingDecisionInboxItem = {
   resolution: string
 }
 
+export type CodingAntigravityStatus = {
+  available: boolean
+  local_available: boolean
+  status: string
+  detail: string
+  models: string[]
+  remote: boolean
+  automatic: boolean
+  billing: string
+}
+
 export type CodingOverview = {
+  antigravity?: CodingAntigravityStatus
   workers?: { id?: string; name?: string; available?: boolean; status?: string }[]
   models?: { status?: string }
   usage?: Record<string, unknown>
@@ -4593,6 +4622,8 @@ export type CompanionPairingCode = {
   endpoints?: string[]
   server_pin?: string
   qr?: CompanionPairingQr | null
+  remote?: boolean
+  lockout_remaining_seconds?: number
 }
 
 export type CompanionOnboardingOffer = {
@@ -4625,24 +4656,86 @@ export type CompanionStudioCapabilities = {
   available: boolean
   detail?: string
   contract_version?: number
-  operations?: string[]
+  operations?: string[] | Record<string, boolean>
+  workbench_path?: string
+  creative_tools?: { id: string; label: string; workbench_path?: string; open_url?: string }[]
+}
+
+export type BlackGridModule = {
+  id: string
+  name: string
+  provider: string
+  enabled: boolean
+  installed: boolean
+  running: boolean
+  healthy: boolean
+  install_status: string
+  install_error?: string
+  comfy_ui_url: string
+  portal_workbench_url?: string
+}
+
+export type BlackGridStatus = {
+  module: BlackGridModule
+  capabilities: CompanionStudioCapabilities
+}
+
+export type BlackGridJob = {
+  id: string
+  prompt_id?: string
+  status: string
+  prompt_excerpt?: string
+  chunk_frames?: number
+  created_at?: string
+}
+
+export type BlackGridOutput = {
+  path: string
+  name: string
+  size_bytes: number
+  modified_at?: string
 }
 
 export type CompanionPairingApiResult =
   | { available: true; pairing: CompanionPairingCode }
-  | { available: false; reason: "not_found" | "error"; message?: string }
+  | { available: false; reason: "not_found" | "error" | "unreachable" | "unhealthy"; message?: string }
+
+/** Core is up but not ready (critical startup step failed) or answering 5xx. */
+async function coreReportsUnhealthy(signal?: AbortSignal): Promise<{ unhealthy: boolean; detail: string }> {
+  try {
+    const response = await fetch(jarvisApiUrl("/api/health"), { cache: "no-store", signal })
+    if (!response.ok) return { unhealthy: true, detail: `health check returned HTTP ${response.status}` }
+    const body = (await response.json()) as { ok?: boolean; startup?: { failed_steps?: { step: string; critical?: boolean }[] } }
+    if (body.ok === false) {
+      const steps = (body.startup?.failed_steps || []).filter((item) => item.critical).map((item) => item.step)
+      return { unhealthy: true, detail: steps.length ? `startup failed: ${steps.join(", ")}` : "core reports not ready" }
+    }
+    return { unhealthy: false, detail: "" }
+  } catch (error) {
+    if (signal?.aborted) throw error
+    return { unhealthy: true, detail: "health check failed" }
+  }
+}
 
 async function companionPairingRequest(
   path: string,
   init?: RequestInit,
 ): Promise<CompanionPairingApiResult> {
+  const controller = new AbortController()
+  const deadline = globalThis.setTimeout(() => controller.abort(), 30000)
   try {
     const headers = authHeaders({ "Content-Type": "application/json", ...(init?.headers as Record<string, string> || {}) })
-    const response = await fetch(jarvisApiUrl(path), { ...init, headers })
+    const response = await fetch(jarvisApiUrl(path), { ...init, headers, signal: controller.signal })
     if (response.status === 404) {
       return { available: false, reason: "not_found" }
     }
     if (!response.ok) {
+      if (response.status >= 500) {
+        const health = await coreReportsUnhealthy(controller.signal)
+        if (health.unhealthy) {
+          return { available: false, reason: "unhealthy", message: `ANZU backend is running but unhealthy (${health.detail}).` }
+        }
+      }
       const text = await response.text()
       let message = text || response.statusText
       try {
@@ -4651,7 +4744,7 @@ async function companionPairingRequest(
       } catch {
         // not JSON
       }
-      return { available: false, reason: "error", message }
+      return { available: false, reason: "error", message: `Pairing request failed (HTTP ${response.status}): ${message}` }
     }
     const raw = await response.json() as CompanionPairingCode
     const pairing: CompanionPairingCode = {
@@ -4665,7 +4758,13 @@ async function companionPairingRequest(
     }
     return { available: true, pairing }
   } catch (err) {
-    return { available: false, reason: "error", message: String(err) }
+    if (controller.signal.aborted) {
+      return { available: false, reason: "error", message: "QR creation timed out. Check that ANZU is running, then try again." }
+    }
+    // Other fetch errors indicate the backend cannot be reached.
+    return { available: false, reason: "unreachable", message: `ANZU backend is not reachable (${String(err)}).` }
+  } finally {
+    globalThis.clearTimeout(deadline)
   }
 }
 
@@ -4682,12 +4781,12 @@ export async function getActiveCompanionPairingCode(): Promise<CompanionPairingA
 }
 
 export async function createCompanionPairingCode(): Promise<CompanionPairingApiResult> {
-  const result = await companionPairingRequest("/api/mobile/manage/pairing-codes", { method: "POST", body: "{}" })
+  const result = await companionPairingRequest("/api/mobile/manage/pairing-codes", { method: "POST", body: JSON.stringify({ prepare_connection: true }) })
   return result
 }
 
 export async function regenerateCompanionPairingCode(): Promise<CompanionPairingApiResult> {
-  const result = await companionPairingRequest("/api/mobile/manage/pairing-codes/regenerate", { method: "POST", body: "{}" })
+  const result = await companionPairingRequest("/api/mobile/manage/pairing-codes/regenerate", { method: "POST", body: JSON.stringify({ prepare_connection: true }) })
   return result
 }
 
@@ -4730,7 +4829,6 @@ export async function startCompanionBuild(options?: {
   endpoint?: string
   mode?: "personalized" | "generic"
   prepareConnection?: boolean
-  remote?: boolean
 }): Promise<CompanionBuildJob> {
   const mode = options?.mode ?? "personalized"
   return api<CompanionBuildJob>("/api/mobile/manage/builds", {
@@ -4739,7 +4837,6 @@ export async function startCompanionBuild(options?: {
       endpoint: options?.endpoint ?? "",
       mode,
       prepare_connection: options?.prepareConnection ?? mode === "personalized",
-      remote: options?.remote ?? true,
     }),
   })
 }
@@ -5091,7 +5188,11 @@ export async function setCybersecurityToolEnabled(
 
 export async function downloadModuleCatalogEntry(
   entryId: string,
-  options?: { mode?: "clone" | "zip"; dest?: "desktop_projects" | "library" },
+  options?: {
+    mode?: "clone" | "zip"
+    dest?: "desktop_projects" | "library" | "documents_projects" | "extra" | "auto"
+    dest_path?: string
+  },
 ): Promise<CybersecurityActionResult> {
   const result = await fetchCybersecurityJson<{ job_id?: string; detail?: string; message?: string }>(
     `/api/modules/catalog/${encodeURIComponent(entryId)}/download`,
@@ -5099,7 +5200,8 @@ export async function downloadModuleCatalogEntry(
       method: "POST",
       body: JSON.stringify({
         mode: options?.mode ?? "clone",
-        dest: options?.dest ?? "library",
+        dest: options?.dest ?? "auto",
+        dest_path: options?.dest_path ?? "",
       }),
     },
   )

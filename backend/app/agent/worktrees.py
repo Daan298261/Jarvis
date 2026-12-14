@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ..config import data_dir, repo_root
+from ..config import data_dir, repo_root, resolved_data_sidecar_dir
 
 TRIAL_BRANCH_PREFIX = "jarvis/autonomous-trial-"
 CODING_BRANCH_PREFIX = "jarvis/coding-task-"
@@ -41,9 +41,15 @@ class WorktreeSpec:
 
 
 def worktrees_root() -> Path:
-    path = data_dir() / "worktrees"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    """`data/worktrees`, or extra-drive `Jarvis/runtime/worktrees` when C: cannot fit."""
+    dest = resolved_data_sidecar_dir(
+        "worktrees",
+        local=data_dir() / "worktrees",
+        markers=(REGISTRY_NAME, CODING_TASKS_NAME),
+        need_bytes=2 * 1024**3,
+    )
+    dest.mkdir(parents=True, exist_ok=True)
+    return dest
 
 
 def _registry_path() -> Path:
@@ -104,11 +110,29 @@ def _git_out(cwd: str | Path, args: list[str]) -> str:
 
 
 def resolve_repo(path: str | Path | None = None) -> Path:
-    target = Path(path).expanduser().resolve() if path else repo_root()
+    if path:
+        from ..config import LOCAL_NETWORK_SCOPE, live_allowed_directories, load_settings
+        from ..tools.safety import resolve_allowed_path
+
+        roots = live_allowed_directories(load_settings().allowed_directories)
+        roots = [root for root in roots if root != LOCAL_NETWORK_SCOPE]
+        roots.extend((str(repo_root()), str(data_dir()), str(worktrees_root())))
+        try:
+            target = resolve_allowed_path(str(path), roots)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise WorktreeError("Git repository must be in an authorized workspace") from exc
+    else:
+        target = repo_root()
     probe = run_git(target, ["rev-parse", "--show-toplevel"], check=False)
     if probe.returncode != 0:
         raise WorktreeError(f"{target} is not a git repository")
-    return Path(probe.stdout.strip()).resolve()
+    toplevel = Path(probe.stdout.strip()).resolve()
+    if path:
+        try:
+            return resolve_allowed_path(str(toplevel), roots)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise WorktreeError("Git top-level must be in an authorized workspace") from exc
+    return toplevel
 
 
 def current_commit(repo: Path) -> str:
@@ -171,10 +195,10 @@ def _unique_branch(when: datetime | None = None) -> str:
     return f"{TRIAL_BRANCH_PREFIX}{stamp}-{suffix}"
 
 
-def create_worktree(source: str | Path | None = None, dest: str | Path | None = None, branch: str | None = None) -> WorktreeSpec:
+def create_worktree(source: str | Path | None = None, dest: str | Path | None = None, branch: str | None = None, *, ref: str = "HEAD") -> WorktreeSpec:
     repo = resolve_repo(source)
     trusted = production_checkout(repo)
-    start = current_commit(repo)
+    start = _git_out(repo, ["rev-parse", "--verify", f"{ref}^{{commit}}"])
     branch_name = branch or _unique_branch()
     if not re.match(r"^jarvis/(autonomous-trial|self-dev|coding-task)-", branch_name):
         raise WorktreeError(
@@ -186,7 +210,7 @@ def create_worktree(source: str | Path | None = None, dest: str | Path | None = 
     if dest_path == trusted:
         raise WorktreeError("Refusing to create an experimental worktree on the trusted checkout")
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    run_git(repo, ["worktree", "add", "-b", branch_name, str(dest_path), "HEAD"])
+    run_git(repo, ["worktree", "add", "-b", branch_name, str(dest_path), start])
     run_git(dest_path, ["config", "user.email", "jarvis-self-dev@localhost"], check=False)
     run_git(dest_path, ["config", "user.name", "Jarvis Self-Development"], check=False)
     spec = WorktreeSpec(

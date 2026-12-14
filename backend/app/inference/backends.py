@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import time
 from pathlib import Path
@@ -13,6 +14,8 @@ from ..config import AppSettings, logs_dir, runtime_dir
 from ..hardware import detect_hardware
 from ..providers.base import ChatMessage
 from .profiles import ModelProfile, profile_gguf, resolve_mmproj
+
+log = logging.getLogger("jarvis.inference.backends")
 
 LLAMA_CPP_ALIASES = {
     "llama.cpp",
@@ -49,7 +52,7 @@ STOCK_PORTS = set(DEFAULT_PORTS.values())
 
 PROBE_PATHS = ("/health", "/v1/models", "/models", "/api/tags")
 # Live n_ctx lives here — not on the OpenAI /v1/models name listing.
-CONTEXT_PROBE_PATHS = ("/props", "/api/v0/models")
+CONTEXT_PROBE_PATHS = ("/props", "/api/v1/models", "/api/v0/models")
 
 
 def _message_text(content: str | list[dict[str, Any]]) -> str:
@@ -176,6 +179,8 @@ async def probe_remote_server(
     last_error = ""
     deadline = time.time() + timeout
     n_ctx = 0
+    loaded_model_contexts: dict[str, int] = {}
+    loaded_model_contexts_error = ""
     async with httpx.AsyncClient(timeout=2, headers=headers) as client:
         while True:
             for path in PROBE_PATHS:
@@ -184,7 +189,7 @@ async def probe_remote_server(
                 except Exception as exc:
                     last_error = str(exc)
                     continue
-                if response.status_code >= 500:
+                if not response.is_success:
                     last_error = f"{path} returned {response.status_code}"
                     continue
                 if health_path is None:
@@ -205,6 +210,18 @@ async def probe_remote_server(
             await asyncio.sleep(0.4)
         if health_path:
             n_ctx = await _probe_loaded_n_ctx(client, base, payloads)
+            try:
+                response = await client.get(base + "/api/ps")
+                response.raise_for_status()
+                for row in response.json().get("models", []):
+                    name = str(row.get("name") or row.get("model") or "")
+                    context = row.get("context_length")
+                    if name and isinstance(context, int) and context > 0:
+                        loaded_model_contexts[name] = context
+            except (httpx.HTTPError, ValueError, AttributeError, TypeError) as exc:
+                # Non-Ollama servers have no /api/ps; the generic n_ctx is used for every model then.
+                loaded_model_contexts_error = f"/api/ps unavailable: {exc}"[:300]
+                log.debug("%s %s; per-model contexts unknown, using n_ctx", base, loaded_model_contexts_error)
     return {
         "ok": health_path is not None,
         "host": host,
@@ -213,6 +230,8 @@ async def probe_remote_server(
         "health_path": health_path,
         "models": models,
         "n_ctx": n_ctx,
+        "loaded_model_contexts": loaded_model_contexts,
+        "loaded_model_contexts_error": loaded_model_contexts_error,
         "error": "" if health_path else (last_error or "no health endpoint answered"),
     }
 
@@ -278,7 +297,9 @@ class InferenceBackend:
         return None
 
     def health_url(self) -> str:
-        return f"http://{self.settings.inference.host}:{self.settings.inference.port}/health"
+        host = getattr(self, "host_override", None) or self.settings.inference.host
+        port = getattr(self, "port_override", None) or self.settings.inference.port
+        return f"http://{host}:{port}/health"
 
     def missing_requirements(self, profile: ModelProfile) -> list[str]:
         return []
@@ -362,6 +383,13 @@ class LlamaCppBackend(InferenceBackend):
         *,
         context_size: int | None = None,
         vision: bool = False,
+        port: int | None = None,
+        host: str | None = None,
+        reasoning: bool | None = None,
+        parallel: int | None = None,
+        n_gpu_layers: int | None = None,
+        keep: int | None = None,
+        prompt_cache: bool | None = None,
     ) -> list[str]:
         hardware = detect_hardware()
         inference = self.settings.inference
@@ -369,6 +397,7 @@ class LlamaCppBackend(InferenceBackend):
         projector = resolve_mmproj(profile) if vision else None
         threads = inference.threads or hardware.cpu_cores
         ctx = int(context_size or profile.context_size or inference.context_size)
+        think = profile.thinking if reasoning is None else bool(reasoning)
         args = [
             str(self.server_path()),
             "--model",
@@ -376,20 +405,20 @@ class LlamaCppBackend(InferenceBackend):
             "--alias",
             profile.alias,
             "--host",
-            inference.host,
+            host or inference.host,
             "--port",
-            str(inference.port),
+            str(inference.port if port is None else int(port)),
             "--ctx-size",
             str(ctx),
             "--keep",
-            "0",
+            str(0 if keep is None else int(keep)),
             "--flash-attn",
             inference.flash_attn,
             "--jinja",
             "--reasoning-format",
             "deepseek",
             "--reasoning",
-            "on" if profile.thinking else "off",
+            "on" if think else "off",
             "--cache-type-k",
             inference.cache_type_k,
             "--cache-type-v",
@@ -408,7 +437,17 @@ class LlamaCppBackend(InferenceBackend):
             "3",
             "--metrics",
         ]
-        if inference.fit:
+        if parallel is not None and int(parallel) > 0:
+            args.extend(["--parallel", str(int(parallel))])
+        # Prompt KV reuse is on in current llama-server builds. Only the off
+        # switch is explicit, so the worker command line stays unchanged.
+        if prompt_cache is False:
+            args.append("--no-cache-prompt")
+        if n_gpu_layers is not None:
+            # Explicit layer count (0 = CPU / SSD, no VRAM). Do not also pass
+            # --fit: fit can still park layers on the GPU or steal worker RAM.
+            args.extend(["--n-gpu-layers", str(int(n_gpu_layers))])
+        elif inference.fit:
             from .ram_policy import effective_fit_target_mib
 
             fit_target = effective_fit_target_mib(self.settings)
@@ -427,14 +466,35 @@ class LlamaCppBackend(InferenceBackend):
         *,
         context_size: int | None = None,
         vision: bool = False,
+        port: int | None = None,
+        host: str | None = None,
+        reasoning: bool | None = None,
+        parallel: int | None = None,
+        n_gpu_layers: int | None = None,
+        keep: int | None = None,
+        prompt_cache: bool | None = None,
+        log_name: str | None = None,
     ) -> bool:
         await self.stop()
-        log_file = logs_dir() / "llama-server.log"
+        self.host_override = host
+        self.port_override = port
+        log_file = logs_dir() / (log_name or "llama-server.log")
         self._log_handle = open(log_file, "ab", buffering=0)
         env = os.environ.copy()
         env["CUDA_MODULE_LOADING"] = "LAZY"
         self._process = await asyncio.create_subprocess_exec(
-            *self.build_args(profile, context_size=context_size, vision=vision),
+            *self.build_args(
+                profile,
+                context_size=context_size,
+                vision=vision,
+                port=port,
+                host=host,
+                reasoning=reasoning,
+                parallel=parallel,
+                n_gpu_layers=n_gpu_layers,
+                keep=keep,
+                prompt_cache=prompt_cache,
+            ),
             cwd=str(runtime_dir()),
             stdout=self._log_handle,
             stderr=self._log_handle,

@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..config import CommentAddressStyle, CommentSarcasm, SocialCommentarySettings
-from ..perception.models import ObservationCandidate
+
+if TYPE_CHECKING:
+    from ..perception.models import ObservationCandidate
 
 _FORBIDDEN_CHARACTER_MARKERS = (
     "codsworth",
@@ -187,14 +189,27 @@ def validate_generated_comment(
     return True, "ok"
 
 
+def _address_suffix(intent: dict[str, Any]) -> str:
+    """Vocative suffix from the same address_vocative helper as speech."""
+    from ..config import SocialCommentarySettings
+    from ..tts.persona_speech import address_vocative
+
+    style = str(intent.get("address_style") or "neutral")
+    name = str(intent.get("configured_address_name") or intent.get("address_name") or "").strip()
+    if style not in {"neutral", "sir_maam", "first_name", "configured"}:
+        style = "neutral"
+    if style in {"first_name", "configured"} and not name:
+        style = "neutral"
+    commentary = SocialCommentarySettings(address_style=style, configured_address_name=name)
+    vocative = address_vocative(commentary)
+    return f", {vocative}" if vocative else ""
+
+
 def template_comment_for_intent(intent: dict[str, Any]) -> str | None:
     topic = str(intent.get("topic") or "")
     value = str(intent.get("value") or "")
     tone = str(intent.get("tone") or "light")
-    address = str(intent.get("address_style") or "neutral")
-    suffix = ""
-    if address == "sir_maam":
-        suffix = ", sir"
+    suffix = _address_suffix(intent)
 
     if topic == "appearance.hair_state" and value == "dishevelled":
         if tone in {"dry", "sharp"}:

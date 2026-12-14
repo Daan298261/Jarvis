@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from ..modules import catalog_download, cybersecurity, supermemory_runtime, crucix_runtime
+from ..studio import blackgrid_runtime
 from ..swarm.capabilities import register_localhost_capabilities
 from ..swarm.nodes import register_localhost_node
 from ..swarm.workers import bind_workers_to_node
@@ -39,12 +40,20 @@ class EnableBody(BaseModel):
 
 class DownloadBody(BaseModel):
     mode: Literal["clone", "zip"] = "clone"
-    dest: Literal["desktop_projects", "library"] = "library"
+    dest: Literal["desktop_projects", "library", "documents_projects", "extra", "auto"] = "auto"
+    dest_path: str = Field(default="", max_length=1024)
 
 
 @router.get("/catalog")
 async def list_catalog() -> dict[str, Any]:
-    return {"entries": [cybersecurity.catalog_list_row(), supermemory_runtime.catalog_list_row(), crucix_runtime.catalog_list_row()]}
+    return {
+        "entries": [
+            blackgrid_runtime.catalog_list_row(),
+            cybersecurity.catalog_list_row(),
+            supermemory_runtime.catalog_list_row(),
+            crucix_runtime.catalog_list_row(),
+        ]
+    }
 
 
 @router.get("/catalog/{entry_id}")
@@ -57,6 +66,9 @@ async def get_catalog_entry(entry_id: str) -> dict[str, Any]:
         return {"module": module, **module}
     if entry_id == crucix_runtime.MODULE_ID:
         module = await crucix_runtime.status()
+        return {"module": module, **module}
+    if entry_id == blackgrid_runtime.MODULE_ID:
+        module = await blackgrid_runtime.status()
         return {"module": module, **module}
     source = catalog_download.allowlisted_source(entry_id)
     if source is None:
@@ -144,6 +156,7 @@ async def download_catalog_entry(entry_id: str, body: DownloadBody) -> dict[str,
             entry_id,
             mode=body.mode,
             dest=body.dest,
+            dest_path=body.dest_path,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

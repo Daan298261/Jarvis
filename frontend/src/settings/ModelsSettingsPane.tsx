@@ -1,5 +1,9 @@
+import { LocalModelDiscovery } from "./LocalModelDiscovery"
+import { EngineModeControl } from "../components/EngineModeControl"
+import { CollapsibleSection } from "../components/CollapsibleSection"
 import { Link } from "react-router-dom"
 import { DecisionTierSettings } from "./DecisionTierSettings"
+import { installSetupComponent } from "../api"
 
 type ModelsSettingsPaneProps = {
   settings: Record<string, unknown>
@@ -21,11 +25,15 @@ export function ModelsSettingsPane({
   const inference = (settings.inference && typeof settings.inference === "object"
     ? settings.inference
     : {}) as Record<string, unknown>
+  const front = (settings.front_responder && typeof settings.front_responder === "object"
+    ? settings.front_responder
+    : {}) as Record<string, unknown>
 
   return (
     <>
-      <div className="card grid settings-pane-card">
-        <h2>Models / Inference</h2>
+      <EngineModeControl />
+      <CollapsibleSection className="card grid settings-pane-card" storageKey="ModelsSettingsPane-Models-Inference" title={<span>Models / Inference</span>}>
+
         <p className="lede" style={{ margin: "0 0 12px" }}>
           Your models, your PC or LAN box — this is not the Jarvis subscription. Local llama.cpp is started by Jarvis.
           A dedicated LAN GPU box, LM Studio, Ollama, vLLM, or SGLang is health-checked only — point host/port at its
@@ -77,24 +85,63 @@ export function ModelsSettingsPane({
             }
           />
         </label>
-        <label>Front chat model (optional)
+        <label>Front model
+          <select
+            value={String(front.profile || "front_2b")}
+            onChange={(e) => save({ front_responder_profile: e.target.value })}
+          >
+            <option value="front_08b">Quick — Qwen3.5 0.8B on CPU</option>
+            <option value="front_2b">Balanced — Qwen3.5 2B on CPU</option>
+            <option value="front_4b">Smarter — Qwen3.5 4B on GPU when it fits</option>
+          </select>
+        </label>
+        <button type="button" onClick={async () => {
+          try { await installSetupComponent("front_08b_model"); setMsg("Quick model download started. Select Quick after it finishes to use it.") }
+          catch (error) { setMsg(error instanceof Error ? error.message : "Quick model download failed") }
+        }}>Download quick 0.8B model (563 MB)</button>
+        <label>Front device
+          <select
+            value={String(front.device || "auto")}
+            onChange={(e) => save({ front_responder_device: e.target.value })}
+          >
+            <option value="auto">Auto (2B CPU, 4B GPU)</option>
+            <option value="cpu">CPU only</option>
+            <option value="gpu">GPU when it fits</option>
+          </select>
+        </label>
+        <label>Where the front model runs
+          <select
+            value={String(front.placement || "local")}
+            onChange={(e) => save({ front_responder_placement: e.target.value })}
+          >
+            <option value="local">This PC (local CPU server)</option>
+            <option value="remote">A LAN node (manual endpoint)</option>
+          </select>
+        </label>
+        {String(front.placement || "local") === "remote" && (
+          <label>Front node URL
+            <input
+              value={String(front.remote_base_url || "")}
+              placeholder="http://192.168.1.20:8089/v1"
+              onBlur={(e) => save({ front_responder_remote_base_url: e.target.value.trim() })}
+              onChange={(e) =>
+                setSettings({
+                  ...settings,
+                  front_responder: { ...front, remote_base_url: e.target.value },
+                })
+              }
+            />
+          </label>
+        )}
+        <label>Front chat model id (optional)
           <input
-            value={String(
-              ((settings.front_responder && typeof settings.front_responder === "object"
-                ? settings.front_responder
-                : {}) as Record<string, unknown>).model || "",
-            )}
-            placeholder="Same host/port as above. Blank uses the loaded model id"
+            value={String(front.model || "")}
+            placeholder="Blank uses the profile alias"
             onBlur={(e) => save({ front_responder_model: e.target.value.trim() })}
             onChange={(e) =>
               setSettings({
                 ...settings,
-                front_responder: {
-                  ...((settings.front_responder && typeof settings.front_responder === "object"
-                    ? settings.front_responder
-                    : {}) as Record<string, unknown>),
-                  model: e.target.value,
-                },
+                front_responder: { ...front, model: e.target.value },
               })
             }
           />
@@ -140,12 +187,13 @@ export function ModelsSettingsPane({
             }}
           />
         </label>
-      </div>
+      </CollapsibleSection>
 
+      <LocalModelDiscovery />
       <DecisionTierSettings save={save} setMsg={setMsg} />
 
-      <div className="card grid settings-pane-card">
-        <h2>Model profile &amp; vision</h2>
+      <CollapsibleSection className="card grid settings-pane-card" storageKey="ModelsSettingsPane-Model-profile-amp-vision" title={<span>Model profile &amp; vision</span>}>
+
         <p className="lede" style={{ margin: "0 0 12px" }}>
           Quality vs speed tradeoffs and vision projector loading.
         </p>
@@ -175,7 +223,7 @@ export function ModelsSettingsPane({
           />
           Load vision projector (uses extra VRAM; leave off for text/tool work)
         </label>
-      </div>
+      </CollapsibleSection>
     </>
   )
 }

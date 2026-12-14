@@ -1,18 +1,24 @@
 import { useState } from "react"
+import { CollapsibleSection } from "../components/CollapsibleSection"
 import { applyRuntimeProfile } from "../hud/applyRuntimeProfile"
-import { useHexStrikeSuiteActive } from "../hud/hexstrikeSuite"
+import { isHexStrikeSuiteProfile, useHexStrikeSuiteActive } from "../hud/hexstrikeSuite"
+import { DAYBREAK_AVATAR_ID, usesDaybreakAppearance } from "../presence/appearanceModes"
 import { useHudOverlayOptional } from "../hud/hudOverlayContext"
 import { NamedPersonaControls } from "../persona/NamedPersonaControls"
+import { PersonaVisualSliders } from "../persona/PersonaVisualSliders"
 import { SessionPersonalityControls } from "../personality/SessionPersonalityControls"
 import { CustomPresencePanel } from "../presence/CustomPresencePanel"
 import { PresenceModePreview } from "../presence/PresenceModePreview"
 import { updatePresentation } from "../presence/presentationSettings"
 import type { PresentationSettings } from "../presence/presenceTypes"
-import { MUSCULAR_HUMANOID_AVATAR_ID } from "../presence/renderers/HumanoidPresence"
+import { MUSCULAR_HUMANOID_AVATAR_ID } from "../presence/renderers/humanoidRuntime"
 import {
+  MYTHIC_LIVING_AVATAR_ID,
+  MYTHIC_AVATAR_CHOICES,
   MYTHIC_LIVE_B_AVATAR_ID,
-  MYTHIC_PORTRAIT_A_AVATAR_ID,
 } from "../presence/mythicPersonaVariant"
+import { PullLampThemeToggle } from "../vendor/shipnotes/PullLampThemeToggle"
+import { ChatAppearanceSettingsSection } from "../chat/ChatAppearanceToggles"
 
 type AppearanceSettingsPaneProps = {
   settings: PresentationSettings
@@ -26,13 +32,16 @@ const APEX_ASSISTIVE =
 export function AppearanceSettingsPane({ settings, showPersona = true }: AppearanceSettingsPaneProps) {
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState("")
-  const { active: hexStrikeActive, profile: hexstrikeProfile } = useHexStrikeSuiteActive()
+  const { active: suiteActive, profiles } = useHexStrikeSuiteActive()
+  const hexStrikeActive = usesDaybreakAppearance(settings, suiteActive)
+  const hexstrikeProfile = profiles.find(isHexStrikeSuiteProfile)
   const overlay = useHudOverlayOptional()
 
   async function apply(patch: Partial<PresentationSettings>, note = "") {
     setBusy(true)
     setMessage("")
     try {
+      overlay?.dismissHexSuiteForOverlay()
       await updatePresentation(patch)
       setMessage(note)
     } catch (error) {
@@ -48,7 +57,7 @@ export function AppearanceSettingsPane({ settings, showPersona = true }: Appeara
     setMessage("")
     try {
       await applyRuntimeProfile(hexstrikeProfile.id || hexstrikeProfile.name)
-      await updatePresentation({ shell: "hud", requestedPresence: "humanoid" })
+      await updatePresentation({ shell: "hud", requestedPresence: "humanoid", avatarId: DAYBREAK_AVATAR_ID })
       overlay?.focusHexSuite()
       setMessage("HexStrike · Daybreak suite active.")
     } catch (error) {
@@ -65,12 +74,15 @@ export function AppearanceSettingsPane({ settings, showPersona = true }: Appeara
         ? "hexstrike"
         : settings.requestedPresence === "humanoid" && settings.avatarId === MUSCULAR_HUMANOID_AVATAR_ID
           ? "muscular_humanoid"
+          : settings.requestedPresence === "particle_bust" && settings.avatarId === MYTHIC_LIVING_AVATAR_ID
+            ? "mythic_living_b"
           : settings.requestedPresence === "particle_bust" && settings.avatarId === MYTHIC_LIVE_B_AVATAR_ID
             ? "mythic_live_b"
           : settings.requestedPresence
 
   return (
     <div className="settings-appearance-pane">
+      <CollapsibleSection title="Presence style" storageKey="appearance-presence-style">
       <p className="jarvis-presence-mode-lede" id="jarvis-presence-mode-help">
         Presence modes are style and profile controls on one shared renderer. Previews match the live look for each profile.
       </p>
@@ -128,34 +140,16 @@ export function AppearanceSettingsPane({ settings, showPersona = true }: Appeara
           <PresenceModePreview mode="muscular_humanoid" />
           Muscular humanoid · showcase
         </button>
-        <button
-          type="button"
-          disabled={busy}
-          className={selected === "particle_bust" ? "active" : ""}
-          onClick={() =>
-            apply(
-              { shell: "hud", requestedPresence: "particle_bust", avatarId: MYTHIC_PORTRAIT_A_AVATAR_ID },
-              "Mythic portrait cloud A active. Persona selections morph immediately on the shared particle stage.",
-            )
-          }
-        >
-          <PresenceModePreview mode="particle_bust" />
-          Mythic persona A · portrait cloud
-        </button>
-        <button
-          type="button"
-          disabled={busy}
-          className={selected === "mythic_live_b" ? "active" : ""}
-          onClick={() =>
-            apply(
-              { shell: "hud", requestedPresence: "particle_bust", avatarId: MYTHIC_LIVE_B_AVATAR_ID },
-              "Mythic persona B active: procedural live particles, direct gaze, pointer and camera attention.",
-            )
-          }
-        >
-          <PresenceModePreview mode="mythic_live_b" />
-          Mythic persona B · live gaze
-        </button>
+        {MYTHIC_AVATAR_CHOICES.map(choice => (
+          <button key={choice.id} type="button" disabled={busy}
+            className={settings.requestedPresence === "particle_bust" && settings.avatarId === choice.id ? "active" : ""}
+            aria-pressed={settings.requestedPresence === "particle_bust" && settings.avatarId === choice.id}
+            onClick={() => apply({ shell: "hud", requestedPresence: "particle_bust", avatarId: choice.id })}
+          >
+            <PresenceModePreview mode="particle_bust" />
+            Mythic persona {choice.label}
+          </button>
+        ))}
         <button
           type="button"
           disabled={busy || !hexstrikeProfile}
@@ -184,14 +178,35 @@ export function AppearanceSettingsPane({ settings, showPersona = true }: Appeara
       <p className="jarvis-presence-mode-apex-help" id="jarvis-apex-ui-help">
         {APEX_ASSISTIVE}
       </p>
+      </CollapsibleSection>
 
+      {!showPersona && <PersonaVisualSliders />}
       {showPersona && (
         <>
-          <SessionPersonalityControls />
-          <NamedPersonaControls />
+          <CollapsibleSection title="Personality" storageKey="appearance-personality"><SessionPersonalityControls /></CollapsibleSection>
+          <CollapsibleSection title="Persona" storageKey="appearance-persona"><NamedPersonaControls /></CollapsibleSection>
         </>
       )}
-      <CustomPresencePanel settings={settings} />
+      <CollapsibleSection title="Custom appearance" storageKey="appearance-custom"><CustomPresencePanel settings={settings} /></CollapsibleSection>
+
+      <CollapsibleSection title="Rendering and motion" storageKey="appearance-rendering">
+      <label>
+        HUD orb (Ship Notes)
+        <select
+          disabled={busy}
+          value={settings.orbVisual}
+          onChange={(event) =>
+            apply(
+              { orbVisual: event.target.value as PresentationSettings["orbVisual"] },
+              "Ship Notes orbs load from /vendor/shipnotes (MIT). Voice orb reacts to TTS when connected.",
+            )
+          }
+        >
+          <option value="apex">Jarvis APEX orb (default)</option>
+          <option value="shipnotes_voice">Ship Notes voice orb</option>
+          <option value="shipnotes_signal">Ship Notes signal orb (status only)</option>
+        </select>
+      </label>
 
       <label>
         Rendering
@@ -241,6 +256,10 @@ export function AppearanceSettingsPane({ settings, showPersona = true }: Appeara
           <option value="full">Full motion</option>
         </select>
       </label>
+
+      </CollapsibleSection>
+      <ChatAppearanceSettingsSection />
+      <PullLampThemeToggle />
 
       {message && <p className="jarvis-presence-controls-message" role="status">{message}</p>}
     </div>

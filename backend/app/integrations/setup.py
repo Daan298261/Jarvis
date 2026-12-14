@@ -4,7 +4,6 @@ import asyncio
 import imaplib
 import json
 import os
-import re
 import shutil
 import smtplib
 import ssl
@@ -16,7 +15,6 @@ from typing import Any
 
 from ..config import load_settings, repo_root, save_settings
 
-EMAIL_PATTERN = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 PAIRING_STATES = {"idle", "starting", "pairing", "connected", "failed"}
 
 
@@ -45,7 +43,9 @@ def normalize_gmail_input(account_name: str, email: str, full_name: str, app_pas
     address = _clean_text(email, "email address", 254).lower()
     display_name = _clean_text(full_name, "display name", 128)
     password = "".join(app_password.split())
-    if not EMAIL_PATTERN.fullmatch(address):
+    local, separator, domain = address.partition("@")
+    first, dot, last = domain.rpartition(".")
+    if not (local and separator and first and dot and last) or "@" in domain or any(c.isspace() for c in address):
         raise IntegrationSetupError("Enter a valid email address.")
     if len(password) < 16 or len(password) > 128:
         raise IntegrationSetupError("Enter the 16-character Google app password.")

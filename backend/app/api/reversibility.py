@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import json
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from ..inference.idle_unload import IDLE_UNLOAD
 from ..policy.approval_grant import (
     TRUSTED_CHANNELS,
     decide_approval_request,
@@ -82,6 +84,7 @@ async def _resume_task_with_grant(task_id: str, grant: dict[str, Any]) -> dict[s
             payload["arguments"] = {}
         task.confirmation_payload = json.dumps(payload)
         await session.commit()
+    IDLE_UNLOAD.touch()  # an owner approval is an owner turn: lifts the Unload hold before the runner loads
     await AGENT.confirm_task(task_id, True, grant_mode=grant_mode)
     return {"resumed": True, "grant_mode": grant_mode}
 
@@ -119,16 +122,19 @@ async def pending_decide(pending_id: str, body: DecideBody):
             outcome.update(resume)
         except Exception as exc:  # noqa: BLE001
             outcome["resumed"] = False
-            outcome["resume_error"] = str(exc)[:300]
+            logging.getLogger(__name__).warning("Approval follow-up resume failed (%s)", type(exc).__name__)
+            outcome["resume_error"] = "The approval was saved, but the task could not resume."
     elif outcome.get("status") == "rejected" and task_id:
         try:
             from ..agent.loop import AGENT
 
+            IDLE_UNLOAD.touch()  # an owner approval is an owner turn: lifts the Unload hold before the runner loads
             await AGENT.confirm_task(str(task_id), False)
             outcome["terminated"] = True
         except Exception as exc:  # noqa: BLE001
             outcome["terminated"] = False
-            outcome["terminate_error"] = str(exc)[:300]
+            logging.getLogger(__name__).warning("Approval follow-up terminate failed (%s)", type(exc).__name__)
+            outcome["terminate_error"] = "The rejection was saved, but the task could not be stopped."
     return outcome
 
 

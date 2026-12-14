@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react"
 import { Link, useNavigate, useParams } from "react-router-dom"
+import { AntigravityCoding } from "../components/AntigravityCoding"
 import {
   approveCodingTask,
   cleanupCodingTask,
@@ -405,6 +406,8 @@ export function CodingPage() {
         you approve. Overlaps go to Decision Inbox and are never auto-resolved. Anzu 1.0 Skill Forge
         candidates live under <Link to="/skills#decision-inbox">Modules / Skills</Link>.
       </p>
+
+      <AntigravityCoding key={selected?.task_id || "adhoc"} status={overview?.antigravity} task={selected} />
 
       {error && (
         <div className="card coding-banner bad" role="alert">

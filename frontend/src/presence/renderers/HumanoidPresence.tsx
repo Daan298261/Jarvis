@@ -5,17 +5,21 @@ import { readVoiceMeter } from "../../tts/voiceAnalyser"
 import { MorphablePresenceStage } from "./MorphablePresenceStage"
 import { preparePortraitCloud } from "./shapes/portraitCloud"
 import {
+  MYTHIC_LIVING_AVATAR_ID,
+  LEGACY_HUMANOID_AVATAR_ID,
+  legacyPersonaShapeId,
   SETTINGS_CLOUD_SHAPE_ID,
-  mythicLiveVariantShapeId,
   usesMythicLiveVariantB,
 } from "../mythicPersonaVariant"
+import { PERSONA_VISUALS, type NamedPersonaId } from "../../persona/namedPersonas"
 import "./humanoid-presence.css"
 
 // The default is the locked production humanoid. Keep its asset and fallback
 // behavior stable; the README-era broad-shouldered figure is opt-in.
 const CURRENT_HUMANOID_ARTWORK = "/presence/jarvis-original/humanoid.webp"
 const MUSCULAR_HUMANOID_ARTWORK = "/presence/jarvis-original/humanoid-muscular.png"
-export const MUSCULAR_HUMANOID_AVATAR_ID = "humanoid_muscular"
+import { MUSCULAR_HUMANOID_AVATAR_ID } from "./humanoidRuntime"
+export { MUSCULAR_HUMANOID_AVATAR_ID } from "./humanoidRuntime"
 
 type HumanoidPresenceProps = {
   snapshot: PresenceSnapshot
@@ -34,29 +38,35 @@ function phaseLabel(phase: PresencePhase): string {
 export function HumanoidPresence({ snapshot, settings, shapeId, personaVisual }: HumanoidPresenceProps) {
   const galaxy = settings.requestedPresence === "galaxy"
   const mythic = settings.requestedPresence === "particle_bust"
+  const personaMode = mythic || galaxy
   const settingsCloud = shapeId === SETTINGS_CLOUD_SHAPE_ID
   const liveVariantB = usesMythicLiveVariantB(settings.avatarId)
   const muscular = !mythic && settings.avatarId === MUSCULAR_HUMANOID_AVATAR_ID
-  const portraitUrl = mythic && personaVisual?.portraitUrl
+  const portraitUrl = personaMode && personaVisual?.portraitUrl
     ? personaVisual.portraitUrl
     : muscular
       ? MUSCULAR_HUMANOID_ARTWORK
       : CURRENT_HUMANOID_ARTWORK
-  const portraitId = mythic
+  const portraitId = personaMode
     ? personaVisual?.personaId || "anzu"
     : muscular
       ? MUSCULAR_HUMANOID_AVATAR_ID
       : "humanoid"
-  const artworkKey = `${portraitId}:${portraitUrl}`
+  const volumetric = personaMode && (liveVariantB || galaxy)
+  const living = volumetric && (settings.avatarId === MYTHIC_LIVING_AVATAR_ID || galaxy)
+  const artworkKey = `${portraitId}:${portraitUrl}:${volumetric}:${living}`
   const [artwork, setArtwork] = useState<{ key: string; shapeId: string }>()
   const [failedArtworkKey, setFailedArtworkKey] = useState<string>()
-  const portraitBacked = !galaxy && !settingsCloud && (!mythic || !liveVariantB)
+  const legacyShape = mythic
+    ? legacyPersonaShapeId(settings.avatarId, PERSONA_VISUALS[personaVisual?.personaId as NamedPersonaId]?.shapeId || "stormbird")
+    : settings.avatarId === LEGACY_HUMANOID_AVATAR_ID ? "humanoid_bust" : undefined
+  const portraitBacked = !settingsCloud && !legacyShape && !(personaMode && shapeId?.startsWith("custom_"))
   const preparing = portraitBacked && mythic && artwork?.key !== artworkKey && failedArtworkKey !== artworkKey
   const prepareError = portraitBacked && mythic && failedArtworkKey === artworkKey
   useEffect(() => {
     let cancelled = false
     if (!portraitBacked) return () => { cancelled = true }
-    preparePortraitCloud(portraitUrl, portraitId)
+    preparePortraitCloud(portraitUrl, portraitId, volumetric, living)
       .then(shapeId => {
         if (cancelled) return
         setArtwork({ key: artworkKey, shapeId })
@@ -68,7 +78,7 @@ export function HumanoidPresence({ snapshot, settings, shapeId, personaVisual }:
         console.warn("Presence artwork unavailable; retaining the current particle figure", error)
       })
     return () => { cancelled = true }
-  }, [artworkKey, portraitBacked, portraitId, portraitUrl])
+  }, [artworkKey, portraitBacked, portraitId, portraitUrl, volumetric, living])
   const [meter, setMeter] = useState({ level: 0, attached: false })
 
   useEffect(() => {
@@ -98,11 +108,9 @@ export function HumanoidPresence({ snapshot, settings, shapeId, personaVisual }:
       settings={settings}
       shapeId={settingsCloud
         ? SETTINGS_CLOUD_SHAPE_ID
-        : (mythic || galaxy) && liveVariantB
-          ? mythicLiveVariantShapeId(shapeId)
-          : galaxy
-            ? shapeId
-            : artwork?.key === artworkKey ? artwork.shapeId : shapeId || "humanoid_bust"}
+        : portraitBacked
+              ? artwork?.shapeId || "humanoid_bust"
+              : legacyShape || shapeId || "humanoid_bust"}
       personaVisual={personaVisual}
       className={`jarvis-presence jarvis-presence-stage jarvis-presence-humanoid${mythic ? " jarvis-presence-particle" : ""}${galaxy ? " galaxy" : ""}`}
       ariaLabel={`${mythic ? personaVisual?.personaLabel || "ANZU mythic" : muscular ? "ANZU muscular humanoid" : "ANZU particle"} presence is ${snapshot.phase === "executing" ? "working" : snapshot.phase}`}
@@ -116,7 +124,7 @@ export function HumanoidPresence({ snapshot, settings, shapeId, personaVisual }:
       )}
       {prepareError && mythic && (
         <span className="jarvis-presence-fallback-note" role="status">
-          Portrait sampling unavailable · using the live particle avatar
+          Avatar artwork unavailable · retaining the previous figure
         </span>
       )}
       {galaxy ? (

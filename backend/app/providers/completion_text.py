@@ -3,7 +3,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
-_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_THINK_OPEN_RE = re.compile("<think>", re.IGNORECASE)
+_THINK_CLOSE_RE = re.compile("</think>", re.IGNORECASE)
 _REASONING_KEYS = (
     "reasoning_content",
     "reasoning",
@@ -86,7 +87,17 @@ def _stringify(value: Any, *, include_reasoning: bool) -> str:
 
 
 def strip_think_blocks(text: str, *, trim: bool = True) -> str:
-    cleaned = _THINK_BLOCK_RE.sub("", text or "")
+    text = text or ""
+    parts = []
+    end = 0
+    while opener := _THINK_OPEN_RE.search(text, end):
+        closer = _THINK_CLOSE_RE.search(text, opener.end())
+        if closer is None:
+            break
+        parts.append(text[end:opener.start()])
+        end = closer.end()
+    parts.append(text[end:])
+    cleaned = "".join(parts)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip() if trim else cleaned
 
@@ -100,7 +111,7 @@ _TRACE_START_RE = re.compile(
     r"|^\s*1\.\s*\*\*\s*(?:analy[sz]e|understand|identify)"
 )
 _FINAL_MARKER_RE = re.compile(
-    r"(?im)^\s*(?:\*\*|#+\s*)?(?:final (?:answer|response|reply|output)|draft (?:response|reply)|response to (?:the )?user|answer)\s*[:：]\s*(?:\*\*)?"
+    r"(?im)^[^\S\r\n]*(?:\*\*|#+[^\S\r\n]*)?(?:final (?:answer|response|reply|output)|draft (?:response|reply)|response to (?:the )?user|answer)[^\S\r\n]*:[^\S\r\n]*(?:\*\*)?"
 )
 _TRACE_BODY_RE = re.compile(
     r"(?i)\b(?:the user (?:wants|is asking|asked|said)|analy[sz]e the request|role:|constraints?:|let me (?:think|check|draft)|i should (?:respond|answer|say)|self-correction|draft\s*\d*:)"
@@ -112,7 +123,7 @@ def _after_final_marker(text: str) -> str:
     if not matches:
         return ""
     tail = text[matches[-1].end():].strip()
-    tail = re.sub(r"^\s*[\"'“”*>]+|[\"'“”*]+\s*$", "", tail).strip()
+    tail = tail.lstrip("\"'\u201c\u201d*>").rstrip("\"'\u201c\u201d*").strip()
     return tail
 
 

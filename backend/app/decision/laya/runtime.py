@@ -71,9 +71,12 @@ _DECIDE_FN: Callable[..., dict[str, Answer]] | None = None  # test injection
 
 
 def set_decide_fn(fn) -> None:
-    """Tests may inject a labeled Laya decide transport. Production leaves this None."""
+    """Tests may inject a labeled Laya decide transport. Always fixture=True."""
     global _DECIDE_FN
     _DECIDE_FN = fn
+    with _LOCK:
+        if fn is not None:
+            _STATE.fixture = True
 
 
 def _executor() -> ThreadPoolExecutor:
@@ -158,35 +161,51 @@ def _load_agent() -> None:
     """Background load of the pinned checkpoint; Laya re-verifies digests before parsing weights."""
     global _AGENT
     started = time.perf_counter()
-    try:
-        pins.ensure_package()
-        import laya  # type: ignore[import-not-found]
+    last_exc: BaseException | None = None
+    # Concurrent first-imports of transformers can raise
+    # "cannot import name 'AutoTokenizer'" transiently; retry before failing warm.
+    for attempt in range(1, 4):
+        try:
+            pins.ensure_package()
+            # Pre-bind AutoTokenizer so Laya does not race a half-initialized transformers.
+            from transformers import AutoTokenizer as _AutoTokenizer  # noqa: F401
 
-        directory = pins.model_dir()
-        if directory is None:
-            raise RuntimeError("Managed Laya model_dir is missing")
-        agent = laya.load(str(directory), expected_sha256=pins.expected_digests())
-        # One warm-up pass so the first owner decision does not pay graph/kernel setup.
-        agent.predict("warm up", {"ready": {"type": "noul", "instructions": "Is this a test?"}})
-        _calibrate(agent)
-        device = str(getattr(agent, "device", "") or "")
-        with _LOCK:
-            _AGENT = agent
-            _STATE.warm = True
-            _STATE.loading = False
-            _STATE.load_error = ""
-            _STATE.device = device
-            _STATE.version = f"laya-{pins.LAYA_PACKAGE_VERSION}@{pins.LAYA_REVISION[:12]}"
-            _STATE.loaded_at = time.time()
-            _STATE.load_ms = (time.perf_counter() - started) * 1000.0
-        log.info("Laya warm on %s in %.0f ms", device or "default device", _STATE.load_ms)
-    except Exception as exc:  # noqa: BLE001 — surfaced in status, never raised into a turn
-        with _LOCK:
-            _AGENT = None
-            _STATE.warm = False
-            _STATE.loading = False
-            _STATE.load_error = str(exc)[:400]
-        log.warning("Laya warm-up failed: %s", exc)
+            import laya  # type: ignore[import-not-found]
+
+            directory = pins.model_dir()
+            if directory is None:
+                raise RuntimeError("Managed Laya model_dir is missing")
+            agent = laya.load(str(directory), expected_sha256=pins.expected_digests())
+            # One warm-up pass so the first owner decision does not pay graph/kernel setup.
+            agent.predict("warm up", {"ready": {"type": "noul", "instructions": "Is this a test?"}})
+            _calibrate(agent)
+            device = str(getattr(agent, "device", "") or "")
+            with _LOCK:
+                _AGENT = agent
+                _STATE.warm = True
+                _STATE.loading = False
+                _STATE.load_error = ""
+                _STATE.device = device
+                _STATE.version = f"laya-{pins.LAYA_PACKAGE_VERSION}@{pins.LAYA_REVISION[:12]}"
+                _STATE.loaded_at = time.time()
+                _STATE.load_ms = (time.perf_counter() - started) * 1000.0
+            log.info("Laya warm on %s in %.0f ms", device or "default device", _STATE.load_ms)
+            return
+        except Exception as exc:  # noqa: BLE001 — surfaced in status, never raised into a turn
+            last_exc = exc
+            msg = str(exc)
+            retryable = "AutoTokenizer" in msg or "partially initialized" in msg.lower()
+            if retryable and attempt < 3:
+                log.warning("Laya warm-up retry %s/3 after import race: %s", attempt, exc)
+                time.sleep(0.5 * attempt)
+                continue
+            break
+    with _LOCK:
+        _AGENT = None
+        _STATE.warm = False
+        _STATE.loading = False
+        _STATE.load_error = "Laya warm-up failed. Check the local runtime and selected model."
+    log.warning("Laya warm-up failed: %s", last_exc)
 
 
 def _calibrate(agent: Any) -> None:
@@ -226,6 +245,9 @@ def _jev_answers_if_available():
 
 
 def _start_load() -> None:
+    from ...engine_mode import decision_engines_enabled
+    if not decision_engines_enabled():
+        return
     global _LOAD_THREAD
     with _LOCK:
         if _STATE.loading or (_STATE.warm and _AGENT is not None):
@@ -245,6 +267,9 @@ def wait_until_warm(timeout_s: float = 120.0) -> bool:
 
 
 def enable(*, warm: bool = True, allow_fixture: bool = True) -> dict[str, Any]:
+    from ...engine_mode import decision_engines_enabled
+    if not decision_engines_enabled():
+        raise RuntimeError("Laya is bypassed in Model only mode")
     ok, reason, manifest = pins.verify_installed(allow_fixture=allow_fixture)
     if not ok:
         raise RuntimeError(reason or "Laya install invalid")
@@ -285,6 +310,9 @@ def disable() -> dict[str, Any]:
 
 def restore_on_startup() -> dict[str, Any] | None:
     """Re-enable and warm a managed install the owner previously enabled."""
+    from ...engine_mode import decision_engines_enabled
+    if not decision_engines_enabled():
+        return None
     flag = pins.install_root() / _ENABLED_FLAG
     if not flag.is_file():
         return None
@@ -533,6 +561,9 @@ def decide_local(
     decision_class: str,
     deadline_ms: float,
 ) -> tuple[dict[str, Answer], float, bool]:
+    from ...engine_mode import decision_engines_enabled
+    if not decision_engines_enabled():
+        raise RuntimeError("Laya is bypassed in Model only mode")
     if not is_ready():
         raise RuntimeError("Laya runtime is not warm/enabled or is busy")
     started = time.perf_counter()

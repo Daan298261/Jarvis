@@ -107,7 +107,7 @@ PROFILES: dict[str, ModelProfile] = {
         mmproj_filename=PRIMARY_MMPROJ,
         thinking=False,
         thinking_mode="off",
-        context_size=8192,
+        context_size=16384,
         temperature=0.7,
         top_p=0.8,
         top_k=20,
@@ -217,6 +217,60 @@ PROFILES: dict[str, ModelProfile] = {
         vision=True,
         fallbacks=("expert", "ornith_9b", "bootstrap", "quality"),
     ),
+    # Front-lane profiles. The shipped default is front_2b (CPU). front_4b is the
+    # optional GPU choice. Filenames match the existing Hugging Face install path.
+    "front_08b": ModelProfile(
+        name="front_08b", label="Quick · Qwen3.5 0.8B", quant="Q4_0",
+        filename="Qwen3.5-0.8B-Q4_0.gguf", family="qwen3.5-0.8b",
+        alias="Qwen3.5-0.8B", repo="ggml-org/Qwen3.5-0.8B-GGUF",
+        repo_dir="Qwen3.5-0.8B-GGUF", mmproj_filename="", thinking=False,
+        thinking_mode="off", context_size=4096, temperature=0.25,
+        top_p=0.8, top_k=20, presence_penalty=0.0,
+        description="Small CPU conversational front. Basic answers and bounded handoffs; tools stay with the worker.",
+        vision=False, fallbacks=(),
+    ),
+    "front_2b": ModelProfile(
+        name="front_2b",
+        label="Faster · Qwen3.5 2B",
+        quant="Q4_K_M",
+        filename="Qwen3.5-2B-Q4_K_M.gguf",
+        family="qwen3.5-2b",
+        alias="Qwen3.5-2B",
+        repo="unsloth/Qwen3.5-2B-GGUF",
+        repo_dir="Qwen3.5-2B-GGUF",
+        mmproj_filename="",
+        thinking=False,
+        thinking_mode="off",
+        context_size=4096,
+        temperature=0.25,
+        top_p=0.8,
+        top_k=20,
+        presence_penalty=0.0,
+        description="Default front responder. Qwen3.5 2B Q4 on CPU so it does not take worker VRAM. Interprets, acknowledges, and hands off.",
+        vision=False,
+        fallbacks=(),
+    ),
+    "front_4b": ModelProfile(
+        name="front_4b",
+        label="Smarter · Qwen3.5 4B",
+        quant="Q4_K_M",
+        filename="Qwen3.5-4B-Q4_K_M.gguf",
+        family="qwen3.5-4b",
+        alias="Qwen3.5-4B",
+        repo="unsloth/Qwen3.5-4B-GGUF",
+        repo_dir="Qwen3.5-4B-GGUF",
+        mmproj_filename="",
+        thinking=False,
+        thinking_mode="off",
+        context_size=4096,
+        temperature=0.25,
+        top_p=0.8,
+        top_k=20,
+        presence_penalty=0.0,
+        description="Optional front responder. Qwen3.5 4B Q4 on GPU only when VRAM remains beside the worker and voice models.",
+        vision=False,
+        fallbacks=("front_2b",),
+    ),
 }
 
 
@@ -226,12 +280,57 @@ def declared_profiles() -> list[ModelProfile]:
 
 def profile_gguf(profile: ModelProfile) -> Path:
     if profile.absolute_path:
-        return Path(profile.absolute_path)
-    return models_dir() / profile.repo_dir / profile.filename
+        bound = Path(profile.absolute_path)
+        if bound.exists():
+            return bound
+    local = models_dir() / profile.repo_dir / profile.filename
+    if local.exists():
+        return local
+    from .lmstudio_catalog import extra_volume_file_named
+
+    extra = extra_volume_file_named(profile.filename)
+    return extra if extra is not None else local
 
 
 def mmproj_path(profile: ModelProfile) -> Path:
-    return models_dir() / profile.repo_dir / profile.mmproj_filename
+    local = models_dir() / profile.repo_dir / profile.mmproj_filename
+    if not profile.mmproj_filename or local.exists():
+        return local
+    from .lmstudio_catalog import extra_volume_file_named
+
+    extra = extra_volume_file_named(profile.mmproj_filename)
+    return extra if extra is not None else local
+
+
+def profile_from_gguf_path(path: Path) -> ModelProfile:
+    """Ad-hoc llama.cpp profile for a discovered owner GGUF (USB/`D:\\Models`)."""
+    from .lmstudio_catalog import parse_quantization
+
+    resolved = Path(path)
+    quant = parse_quantization(resolved.name) or "Q4"
+    stem = resolved.stem or "local-gguf"
+    return ModelProfile(
+        name="local_gguf",
+        label=stem,
+        quant=quant,
+        filename=resolved.name,
+        family="local-gguf",
+        alias=stem,
+        repo="local/gguf",
+        repo_dir=resolved.parent.name,
+        mmproj_filename="",
+        thinking=True,
+        thinking_mode="selective",
+        context_size=32768,
+        temperature=0.6,
+        top_p=0.95,
+        top_k=20,
+        presence_penalty=0.0,
+        description=f"Owner GGUF at {resolved}",
+        vision=False,
+        fallbacks=("bootstrap", "balanced"),
+        absolute_path=str(resolved),
+    )
 
 
 def resolve_mmproj(profile: ModelProfile | None = None) -> Path | None:
@@ -353,6 +452,8 @@ def qwen38_27b_heretic_profile() -> ModelProfile | None:
 
 def available_profiles() -> list[ModelProfile]:
     installed = [profile for profile in PROFILES.values() if profile_gguf(profile).exists()]
+    from .model_discovery import discovered_model_profiles
+    installed.extend(p for p in discovered_model_profiles().values() if profile_gguf(p).exists())
     heretic = qwen38_27b_heretic_profile()
     if heretic is not None:
         installed = [heretic, *installed]
@@ -379,6 +480,10 @@ def _with_alt_weights(requested: ModelProfile, alt: ModelProfile) -> ModelProfil
 
 def resolve_profile(name: str) -> ModelProfile:
     key = (name or "bootstrap").lower()
+    from .model_discovery import resolve_discovered_profile
+    discovered = resolve_discovered_profile(key)
+    if discovered is not None:
+        return discovered
     if key == "reliable":
         key = "quality"
     if key in {"qwen38_9b", "qwen3.8-9b", "qwen38-9b"}:

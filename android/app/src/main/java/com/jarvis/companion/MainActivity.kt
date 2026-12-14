@@ -11,11 +11,13 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
-import androidx.activity.ComponentActivity
+import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.foundation.background
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -29,6 +31,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -44,11 +47,29 @@ import java.time.ZoneId
 import java.util.concurrent.atomic.AtomicBoolean
 
 private val Gold = Color(0xFFF5A623)
-private val Ink = Color(0xFF070B12)
-private val Panel = Color(0xFF111B28)
-private val Muted = Color(0xFF8C9CAF)
+private val Ink = Color(0xFF02050A)
+private val Panel = Color(0xFF0B151E)
+internal val Muted = Color(0xFF8C9CAF)
+/** Shared error text colour for settings rows (voice packs, sponsor credit). */
+internal val ErrorText = Color(0xFFE8A87C)
+/** Key of the Notifications tab; the visible label is localized. */
+private const val NOTIFICATIONS_TAB = "Notifications"
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
+    private lateinit var accessLock: AppAccessLock
+    private lateinit var secureScreen: SecureScreen
+    override fun onResume() {
+        super.onResume()
+        if (::secureScreen.isInitialized) secureScreen.apply()
+        if (WakeSettings(this).enabled && ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            runCatching { startForegroundService(Intent(this, AnzuWakeService::class.java).setAction("enable")) }
+                .onFailure { WakeAudioState.status.value = "Could not resume wake listening: ${it.message}" }
+        }
+    }
+    override fun onStop() {
+        if (::accessLock.isInitialized) accessLock.background()
+        super.onStop()
+    }
     private var latestIntent by mutableStateOf<Intent?>(null)
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -56,9 +77,27 @@ class MainActivity : ComponentActivity() {
         latestIntent = intent
     }
     override fun onCreate(savedInstanceState: Bundle?) {
+        setTheme(R.style.AppTheme)
         super.onCreate(savedInstanceState)
+        secureScreen = SecureScreen(this)
+        accessLock = AppAccessLock(this)
         latestIntent = intent
         setContent {
+            val savedUi = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
+            if (accessLock.locked) {
+                MaterialTheme(colorScheme = darkColorScheme(primary = Gold, background = Ink, surface = Panel)) {
+                    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                        AppLockedScreen(accessLock)
+                    }
+                }
+                return@setContent
+            }
+            savedUi.SaveableStateProvider("app") {
+            var showSplash by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(true) }
+            if (showSplash) {
+                AnzuSplash(onFinished = { showSplash = false })
+                return@SaveableStateProvider
+            }
             val model: CompanionModel = viewModel()
             val state by model.state.collectAsStateWithLifecycle()
             val app = application as JarvisApp
@@ -70,7 +109,18 @@ class MainActivity : ComponentActivity() {
             var showPostPairPackOffer by remember { mutableStateOf(false) }
             var showPostPairVoiceOffer by remember { mutableStateOf(false) }
             val callState by CurrentCall.state.collectAsStateWithLifecycle()
-            var tab by remember { mutableStateOf("Home") }
+            var tab by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("Home") }
+            val offgridPrefs = remember { context.getSharedPreferences("offgrid_ui", MODE_PRIVATE) }
+            var offgridTab by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(offgridPrefs.getBoolean("show_tab", false)) }
+            var confirmOffgrid by remember { mutableStateOf(false) }
+            androidx.activity.compose.BackHandler(enabled = tab == "Offgrid chat" || tab == "Assistant" || tab == "Memory") {
+                tab = if (tab == "Offgrid chat") "Offgrid" else if (tab == "Memory") "Chat" else "More"
+            }
+            val noticeStore = app.notices
+            val notices by noticeStore.notices.collectAsStateWithLifecycle()
+            val unreadNotices = notices.count { !it.read }
+            // Viewing the tab reads everything in it, including notices that arrive while it is open.
+            LaunchedEffect(tab, notices.filterNot { it.read }.map { it.id }) { if (tab == NOTIFICATIONS_TAB) noticeStore.markAllRead() }
             var pairingScanRequest by remember { mutableStateOf(false) }
             var draft by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("") }
             var incomingCall by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
@@ -91,7 +141,9 @@ class MainActivity : ComponentActivity() {
                     incomingCall = null
                 }
             }
-            val mic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted -> if (granted) model.toggleRecord() }
+            val mic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted -> if (granted) model.toggleRecord() else model.micPermissionDenied() }
+            val modelFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let(model::importModel) }
+            val pickModelFile = { modelFile.launch(arrayOf("application/octet-stream", "*/*")) }
             val attachment = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri -> uri?.let(model::upload) }
             val videoPick = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri -> uri?.let(model::upload) }
             var photoPath by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
@@ -140,7 +192,20 @@ class MainActivity : ComponentActivity() {
             val postPairVoiceOffer = remember(showPostPairVoiceOffer, state.voiceSttStatus) { recommendedVoicePackOffer(model) }
             LaunchedEffect(latestIntent) {
                 val delivered = latestIntent ?: return@LaunchedEffect
+                if (delivered.getBooleanExtra("anzu_assistant_settings", false)) {
+                    tab = "Assistant"
+                    delivered.removeExtra("anzu_assistant_settings")
+                }
                 delivered.getStringExtra("incoming_call")?.let { incomingCall = it }
+                if (delivered.action == Intent.ACTION_ASSIST || delivered.action == ANZU_VOICE_ASSIST_ACTION || delivered.getBooleanExtra("anzu_assist", false)) {
+                    tab = "Chat"
+                    if ((delivered.action == ANZU_VOICE_ASSIST_ACTION || delivered.getBooleanExtra("anzu_voice", false)) && !state.recording) {
+                        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) model.toggleRecord()
+                        else mic.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                    delivered.removeExtra("anzu_assist"); delivered.removeExtra("anzu_voice")
+                    delivered.action = null
+                }
                 delivered.getStringExtra(Intent.EXTRA_TEXT)?.let { draft = it; tab = "Chat" }
                 val shared = mutableListOf<android.net.Uri>()
                 @Suppress("DEPRECATION")
@@ -166,6 +231,17 @@ class MainActivity : ComponentActivity() {
                 delivered.clipData = null
             }
             MaterialTheme(colorScheme = darkColorScheme(primary = Gold, background = Ink, surface = Panel, onSurface = Color(0xFFE7EDF5), secondary = Color(0xFF74DCCD))) {
+                PhoneActionApprovalDialog()
+                if (confirmOffgrid) AlertDialog(onDismissRequest = { confirmOffgrid = false },
+                    title = { Text("Offgrid") },
+                    text = { Text(if (offgridTab) "Remove the Offgrid tab? Downloaded maps and knowledge stay on this phone." else "Add an Offgrid tab with offline maps, local chat and knowledge for preparedness and travel?") },
+                    confirmButton = { TextButton(onClick = {
+                        offgridTab = !offgridTab
+                        offgridPrefs.edit().putBoolean("show_tab", offgridTab).apply()
+                        confirmOffgrid = false
+                        if (offgridTab) tab = "Offgrid"
+                    }) { Text(if (offgridTab) "Remove tab" else "Add tab") } },
+                    dismissButton = { TextButton(onClick = { confirmOffgrid = false; tab = "Offgrid" }) { Text("Open menu") } })
                 PostPairOfflinePackOfferDialog(
                     visible = showPostPairPackOffer && postPairPackOffer != null,
                     packLabel = postPairPackOffer?.label ?: "",
@@ -214,40 +290,47 @@ class MainActivity : ComponentActivity() {
                         PostPairVoicePackOfferPrefs.markHandled(context, model.api.deviceId)
                     },
                 )
-                if (incomingCall != null) AlertDialog(onDismissRequest = { incomingCall = null }, title = { Text("Jarvis is calling") },
+                if (incomingCall != null) AlertDialog(onDismissRequest = { incomingCall = null }, title = { Text(stringResource(R.string.anzu_is_calling)) },
                     text = { Text("Answer to discuss the event. Your microphone stays off until you answer.") },
                     confirmButton = { TextButton(onClick = { callPermission.launch(Manifest.permission.RECORD_AUDIO) }) { Text("Answer") } },
                     dismissButton = { TextButton(onClick = { val id = incomingCall; incomingCall = null; model.action { if (id != null) model.api.json("/calls/$id/end", "POST") } }) { Text("Decline") } })
                 Scaffold(containerColor = Ink, bottomBar = {
                     NavigationBar(containerColor = Ink) {
-                        listOf("Home" to Icons.Outlined.RadioButtonChecked, "Chat" to Icons.Outlined.ChatBubbleOutline,
-                            "Tasks" to Icons.Outlined.Checklist, "Studio" to Icons.Outlined.AutoAwesome, "More" to Icons.Outlined.Tune).forEach { (label, icon) ->
-                            NavigationBarItem(selected = tab == label, onClick = { tab = label }, icon = { Icon(icon, label) }, label = { Text(label) })
+                        val visibleTabs = PhoneUiAvailability.tabs(state.connected, state.tasks.isNotEmpty() || state.codingDecisions.isNotEmpty(), offgridTab)
+                        LaunchedEffect(visibleTabs, tab) {
+                            if (!PhoneUiAvailability.destinationAvailable(tab, visibleTabs)) tab = "Home"
                         }
+                        listOf("Home" to Icons.Outlined.RadioButtonChecked, "Chat" to Icons.Outlined.ChatBubbleOutline,
+                            "Tasks" to Icons.Outlined.Checklist, "More" to Icons.Outlined.Tune)
+                            .plus(if (offgridTab) listOf("Offgrid" to Icons.Outlined.ElectricalServices) else emptyList())
+                            .filter { it.first in visibleTabs }.forEach { (label, icon) ->
+                            NavigationBarItem(selected = tab == label || (label == "Offgrid" && tab == "Offgrid chat"), onClick = { tab = label }, icon = {
+                                if (label == "Offgrid") androidx.compose.foundation.Image(
+                                    androidx.compose.ui.res.painterResource(R.drawable.ic_offgrid_pylon), label, Modifier.size(24.dp))
+                                else Icon(icon, label)
+                            }, label = { Text(label, maxLines = 1) })
+                        }
+
                     }
                 }) { padding ->
                     Column(Modifier.fillMaxSize().padding(padding).padding(horizontal = 20.dp)) {
                         Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text("J A R V I S", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                            Text(if (state.connected) "● CONNECTED" else "○ OFFLINE", fontSize = 10.sp, color = if (state.connected) Color(0xFF74DCCD) else Muted)
+                            Text(AnzuBranding.DISPLAY_NAME, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                            val indicator = CompanionMode.indicator(state.connected, state.pendingApproval, state.localModelReady, paired)
+                            Text(
+                                indicator.label,
+                                fontSize = 10.sp,
+                                letterSpacing = 1.sp,
+                                color = when (indicator.mode) {
+                                    AnswerMode.DESKTOP -> Color(0xFF74DCCD)
+                                    AnswerMode.PHONE -> Gold
+                                    else -> Muted
+                                },
+                            )
+                            HomeNoticeIndicator(unreadNotices, ongoing = notices.any { it.live }) { tab = NOTIFICATIONS_TAB }
                         }
-                        if (state.error != null) Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF34251D)), modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
-                            Text(state.error.orEmpty(), Modifier.padding(12.dp), fontSize = 12.sp)
-                        }
-                        if (state.pendingMessage) Card(modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
-                            var dismiss by remember { mutableStateOf(false) }
-                            Column(Modifier.padding(12.dp)) {
-                                Text("A message is waiting for confirmation", fontSize = 13.sp)
-                                Row {
-                                    TextButton(onClick = { model.retryPending() }, enabled = !state.busy) { Text("Retry safely") }
-                                    TextButton(onClick = { dismiss = true }, enabled = !state.busy) { Text("Dismiss") }
-                                }
-                            }
-                            if (dismiss) AlertDialog(onDismissRequest = { dismiss = false }, title = { Text("Dismiss pending message?") },
-                                text = { Text("Jarvis may already be working on it. Check Tasks before sending it again. Dismissing does not cancel a task.") },
-                                confirmButton = { TextButton(onClick = { dismiss = false; model.dismissPending() }) { Text("Dismiss") } },
-                                dismissButton = { TextButton(onClick = { dismiss = false }) { Text("Keep") } })
-                        }
+                        // Status banners (desktop offline, errors, pending message, download failures) live in the
+                        // Notifications tab now; Home only shows the unread marker in the header above.
                         if (callState.active) Card(modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
                             var routes by remember { mutableStateOf(false) }
                             Column(Modifier.padding(12.dp)) {
@@ -267,7 +350,28 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         }
+                        if (tab == "Home" || tab == "Chat") DesktopProjectsButton(state, model) { tab = "Chat" }
                         when (tab) {
+                            NOTIFICATIONS_TAB -> NotificationsScreen(
+                                notices = notices,
+                                actionsEnabled = !state.busy,
+                                onAction = { action ->
+                                    when (action) {
+                                        NoticeAction.RETRY_PENDING -> model.retryPending()
+                                        NoticeAction.DISCARD_PENDING -> model.dismissPending()
+                                        NoticeAction.PAIR -> { pairingScanRequest = true; tab = "More" }
+                                        NoticeAction.SCAN_WIFI -> model.startLanScan()
+                                        NoticeAction.RETRY_MODEL_DOWNLOAD -> model.downloadCompanionPack()
+                                        NoticeAction.RETRY_VOICE_DOWNLOAD -> model.downloadRecommendedVoicePacks()
+                                        NoticeAction.OPEN_APP_SETTINGS -> startActivity(
+                                            Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                                android.net.Uri.fromParts("package", packageName, null)),
+                                        )
+                                    }
+                                },
+                                onDismiss = noticeStore::dismiss,
+                                onClearAll = noticeStore::clearAll,
+                            )
                             "Home" -> {
                                 Spacer(Modifier.height(12.dp))
                                 Text("YOUR INTELLIGENCE, EVERYWHERE", fontSize = 10.sp, color = Muted, letterSpacing = 2.sp)
@@ -295,15 +399,28 @@ class MainActivity : ComponentActivity() {
                                 Text(
                                     if (state.recording) "I’m listening."
                                     else if (state.speaking) "Speaking"
-                                    else if (!state.connected) "Pair with Jarvis on your desktop to connect."
+                                    else if (CompanionMode.needsPhoneSetup(state.connected, state.localModelReady)) stringResource(R.string.set_up_anzu_on_phone)
                                     else "What’s on your mind?",
-                                    fontSize = if (!state.connected && !state.recording && !state.speaking) 22.sp else 28.sp,
+                                    fontSize = if (CompanionMode.needsPhoneSetup(state.connected, state.localModelReady) && !state.recording && !state.speaking) 22.sp else 28.sp,
                                     fontWeight = FontWeight.Light,
                                 )
                                 if (state.liveTranscript.isNotEmpty()) Text(state.liveTranscript, fontSize = 14.sp, color = Gold, modifier = Modifier.padding(top = 8.dp))
-                                Text(state.activity, fontSize = 12.sp, color = Muted, modifier = Modifier.padding(top = 8.dp, bottom = 8.dp))
+                                HomeReplyLines(state)
                                 if (state.lanLabel.isNotEmpty()) Text(state.lanLabel, fontSize = 13.sp, color = Gold, modifier = Modifier.padding(bottom = 8.dp))
-                                if (!state.connected) {
+                                if (CompanionMode.needsPhoneSetup(state.connected, state.localModelReady)) {
+                                    PhoneSetupCard(state, devicePack, deviceChrome, pickModelFile)
+                                }
+                                if (!state.connected && state.localModelReady) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(top = 12.dp)) {
+                                        Button(onClick = { mic.launch(Manifest.permission.RECORD_AUDIO) }, modifier = Modifier.weight(1f)) {
+                                            Icon(Icons.Outlined.Mic, null); Spacer(Modifier.width(6.dp)); Text(if (state.recording) "Send voice" else stringResource(R.string.talk_to_anzu))
+                                        }
+                                        OutlinedButton(onClick = { tab = "Chat" }, modifier = Modifier.weight(1f)) { Text("Write a message") }
+                                    }
+                                    if (!paired) TextButton(onClick = { tab = "More" }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
+                                        Text("Pair a desktop for tasks and tools", color = Muted)
+                                    }
+                                } else if (!state.connected) {
                                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                                         Button(
                                             onClick = { pairingScanRequest = true; tab = "More" },
@@ -324,53 +441,51 @@ class MainActivity : ComponentActivity() {
                                 } else {
                                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(top = 12.dp)) {
                                         Button(onClick = { mic.launch(Manifest.permission.RECORD_AUDIO) }, modifier = Modifier.weight(1f)) {
-                                            Icon(Icons.Outlined.Mic, null); Spacer(Modifier.width(6.dp)); Text(if (state.recording) "Send voice" else "Talk to Jarvis")
+                                            Icon(Icons.Outlined.Mic, null); Spacer(Modifier.width(6.dp)); Text(if (state.recording) "Send voice" else stringResource(R.string.talk_to_anzu))
                                         }
                                         OutlinedButton(onClick = {
                                             callPermission.launch(Manifest.permission.RECORD_AUDIO)
-                                        }, enabled = state.capabilities.optJSONObject("calls")?.optBoolean("available") == true) { Icon(Icons.Outlined.Call, "Start call") }
+                                        }, enabled = state.connected && !state.busy && state.capabilities.optJSONObject("calls")?.optBoolean("available") == true) { Icon(Icons.Outlined.Call, "Start call") }
                                     }
                                     TextButton(onClick = { tab = "Chat" }, modifier = Modifier.align(Alignment.CenterHorizontally)) { Text("Or write a message", color = Muted) }
                                 }
                             }
                             "Chat" -> {
-                                offlineChatBanner(state.connected, paired, devicePack.status)?.let { bannerText ->
-                                    Card(
-                                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                                        colors = CardDefaults.cardColors(containerColor = Color(0xFF1A2838)),
-                                    ) {
-                                        Column(Modifier.padding(12.dp)) {
-                                            Text("OFFLINE MODE", color = Gold, fontSize = 10.sp, letterSpacing = 1.sp)
-                                            Text(bannerText, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
-                                            if (devicePack.status == DevicePackStatus.DOWNLOADING && devicePack.downloadProgress != null) {
-                                                LinearProgressIndicator(
-                                                    progress = { devicePack.downloadProgress!!.coerceIn(0f, 1f) },
-                                                    modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                                if (state.liveTranscript.isNotBlank() && state.recording) Text(state.liveTranscript, color = Gold)
+                                if (state.handoffText.isNotBlank()) Text(state.handoffText, color = Color(0xFF3AD4FF))
+                                PhoneAnswerOptions(model) { tab = "Memory" }
+                                if (state.connected) ConversationPickers(state, model::selectModel, model::selectVoice)
+                                else Text(phoneModelStatus(state, devicePack), color = Muted, fontSize = 11.sp)
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    TextButton(onClick = { model.openConversation(null) }) { Text("New conversation") }
+                                    var history by remember { mutableStateOf(false) }
+                                    Box { TextButton(onClick = { history = true }) { Text("History") }
+                                        DropdownMenu(history, { history = false }) {
+                                            val desktop = if (state.connected) state.conversations else emptyList()
+                                            if (desktop.isEmpty() && state.localConversations.isEmpty()) {
+                                                DropdownMenuItem(text = { Text("No conversations yet", color = Muted) }, onClick = { history = false }, enabled = false)
+                                            }
+                                            desktop.forEach { c -> DropdownMenuItem(text = { Text(c.optString("title")) }, onClick = { history = false; model.openConversation(c.getString("id")) }) }
+                                            state.localConversations.forEach { c ->
+                                                DropdownMenuItem(
+                                                    text = { Text(c.optString("title") + " · on this phone") },
+                                                    onClick = { history = false; model.openConversation(c.getString("id")) },
+                                                    trailingIcon = {
+                                                        IconButton(onClick = { model.deleteLocalConversation(c.getString("id")) }) {
+                                                            Icon(Icons.Outlined.DeleteOutline, "Delete conversation")
+                                                        }
+                                                    },
                                                 )
                                             }
                                         }
                                     }
                                 }
-                                state.voiceRouteBanner?.let { banner ->
-                                    Text(banner, color = Gold, fontSize = 12.sp, modifier = Modifier.padding(bottom = 6.dp))
-                                }
-                                if (state.onDeviceVoiceActive) {
-                                    Text("On-device voice", color = Gold, fontSize = 11.sp, modifier = Modifier.padding(bottom = 4.dp))
-                                }
-                                ConversationPickers(state, model::selectModel, model::selectVoice)
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    TextButton(onClick = { model.openConversation(null) }) { Text("New conversation") }
-                                    var history by remember { mutableStateOf(false) }
-                                    Box { TextButton(onClick = { history = true }) { Text("History") }
-                                        DropdownMenu(history, { history = false }) { state.conversations.forEach { c -> DropdownMenuItem(text = { Text(c.optString("title")) }, onClick = { history = false; model.openConversation(c.getString("id")) }) } }
-                                    }
-                                }
                                 LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp), contentPadding = PaddingValues(vertical = 8.dp)) {
-                                    if (state.messages.isEmpty()) item { Text("One conversation across your phone and Jarvis. Send a message, file, or voice note.", color = Muted, modifier = Modifier.padding(vertical = 24.dp)) }
+                                    if (state.messages.isEmpty()) item { Text(stringResource(R.string.chat_empty_hint), color = Muted, modifier = Modifier.padding(vertical = 24.dp)) }
                                     items(state.messages) { message ->
                                         Card(colors = CardDefaults.cardColors(containerColor = if (message.optString("role") == "user") Color(0xFF222B38) else Panel), modifier = Modifier.fillMaxWidth()) {
                                             Column(Modifier.padding(16.dp)) {
-                                                Text(if (message.optString("role") == "user") "YOU" else "JARVIS", color = Gold, fontSize = 10.sp)
+                                                Text(if (message.optString("role") == "user") "YOU" else AnzuBranding.DISPLAY_NAME, color = Gold, fontSize = 10.sp)
                                                 Text(message.optString("text"), Modifier.padding(top = 8.dp), fontSize = 15.sp)
                                                 if (message.optString("role") == "assistant") TextButton(onClick = { model.speak(message.optString("text")) }) { Icon(Icons.Outlined.VolumeUp, null); Text(if (state.speaking) " Stop" else " Read aloud") }
                                             }
@@ -394,29 +509,86 @@ class MainActivity : ComponentActivity() {
                                     IconButton(onClick = { cameraPermission.launch(Manifest.permission.CAMERA) }) { Icon(Icons.Outlined.PhotoCamera, "Take photo") }
                                     IconButton(onClick = { mic.launch(Manifest.permission.RECORD_AUDIO) }) { Icon(if (state.recording) Icons.Outlined.Stop else Icons.Outlined.Mic, "Voice message") }
                                     Spacer(Modifier.weight(1f))
-                                    Button(onClick = { model.send(draft) }, enabled = draft.isNotBlank() && !state.busy) { Text("Send"); Icon(Icons.Outlined.ArrowUpward, null) }
+                                    Button(onClick = { model.send(draft); draft = "" }, enabled = draft.isNotBlank() && !state.busy) { Text("Send"); Icon(Icons.Outlined.ArrowUpward, null) }
                                 }
                             }
                             "Tasks" -> {
                                 Text("Your swarm at work", fontSize = 25.sp, modifier = Modifier.padding(vertical = 12.dp))
+                                if (!state.connected) InfoCard("Needs the ANZU desktop", CompanionMode.desktopOnlyNotice(DesktopFeature.TASKS))
                                 LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                     if (state.swarm.length() > 0) item { SwarmOverviewCard(state.swarm) }
                                     if (state.coding.length() > 0) item { CodingOverviewCard(state.coding) }
                                     items(state.codingDecisions, key = { "decision-${it.optString("id")}" }) { decision ->
                                         CodingDecisionCard(decision, model)
                                     }
-                                    if (state.tasks.isEmpty()) item { Text("Tasks appear here as soon as Jarvis starts working.", color = Muted) }
+                                    if (state.tasks.isEmpty() && state.connected) item { Text(stringResource(R.string.tasks_empty_hint), color = Muted) }
                                     items(state.tasks, key = { "task-${it.optString("id")}" }) { task -> TaskCard(task, model) }
                                 }
                             }
                             "Studio" -> StudioScreen(model, state)
-                            "More" -> MoreScreen(model, state, deviceChrome, devicePack, pairingScanRequest) { pairingScanRequest = false }
+                            "Memory" -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) { PhoneMemorySettings(model) }
+                            "Assistant" -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) { AssistantSettings(model) }
+                            "Offgrid" -> OffgridScreen(state, onChat = { tab = "Offgrid chat" })
+                            "Offgrid chat" -> OffgridChatScreen(model, state)
+                            "More" -> MoreScreen(model, state, deviceChrome, devicePack, accessLock, secureScreen, pickModelFile, pairingScanRequest, onOffgrid = { confirmOffgrid = true }, onNotices = { tab = NOTIFICATIONS_TAB }) { pairingScanRequest = false }
                         }
                     }
                 }
             }
+            }
         }
     }
+}
+
+/** First run without a desktop: get a model onto the phone by download or from a file. */
+@Composable internal fun PhoneSetupCard(
+    state: CompanionState,
+    devicePack: DevicePackChromeState,
+    chrome: CompanionDeviceModelChrome,
+    pickModelFile: () -> Unit,
+) {
+    Card(Modifier.fillMaxWidth().padding(bottom = 10.dp), colors = CardDefaults.cardColors(containerColor = Color(0xFF1A2838))) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("ANZU ON THIS PHONE", color = Gold, fontSize = 10.sp, letterSpacing = 1.sp)
+            Text(stringResource(R.string.phone_setup_body), fontSize = 13.sp)
+            val recommended = devicePack.availablePacks.firstOrNull { it.id == devicePack.selectedPackId } ?: devicePack.availablePacks.firstOrNull()
+            recommended?.let { Text(it.label, color = Muted, fontSize = 12.sp) }
+            // RFC-0235: per-transfer stage, bytes, rate and Cancel/Resume, layered on the existing setup card.
+            val transfer = devicePack.downloads.values.firstOrNull { it.active }
+                ?: devicePack.downloads[devicePack.selectedPackId]?.takeIf { it.stage != ModelDownloadStage.READY }
+            // The legacy bar and "Downloading… N%" stay exactly as before; the transfer view then skips its own bar.
+            val legacyBar = devicePack.status == DevicePackStatus.DOWNLOADING || state.modelImportBusy
+            if (transfer != null) ModelTransferFeedback(transfer,
+                { chrome.cancelDownload(transfer.packId) }, { chrome.downloadPack(transfer.packId) }, showBar = !legacyBar)
+            if (legacyBar) {
+                LinearProgressIndicator(
+                    progress = { (state.localPackProgress / 100f).coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(if (state.modelImportBusy) state.modelImportMessage else "Downloading… ${state.localPackProgress}%", color = Muted, fontSize = 11.sp)
+            }
+            devicePack.error?.let { Text(it, color = Color(0xFFE8A87C), fontSize = 12.sp) }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { chrome.downloadSelectedPack() },
+                    enabled = !state.busy && devicePack.status != DevicePackStatus.DOWNLOADING,
+                    modifier = Modifier.weight(1f),
+                ) { Text("Download model") }
+                OutlinedButton(
+                    onClick = pickModelFile,
+                    enabled = !state.busy && devicePack.status != DevicePackStatus.DOWNLOADING,
+                    modifier = Modifier.weight(1f),
+                ) { Text("Load from file") }
+            }
+            Text(stringResource(R.string.phone_setup_file_hint), color = Muted, fontSize = 11.sp)
+        }
+    }
+}
+
+private fun phoneModelStatus(state: CompanionState, devicePack: DevicePackChromeState): String = when {
+    state.offlineAnswering -> "Answering on this phone…"
+    state.localModelReady -> "On this phone · ${devicePack.selectedPackLabel.ifBlank { "offline model" }}"
+    else -> "No model on this phone yet — set one up under More → Models"
 }
 
 @Composable private fun ConversationPickers(
@@ -436,13 +608,29 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/**
+ * Home's reply lines. While an on-device reply streams, [CompanionState.liveLocalReply] is the one
+ * visible copy: the last assistant message is that same partial text (or the previous turn's reply),
+ * so it is hidden until the stream ends.
+ */
+@Composable
+internal fun HomeReplyLines(state: CompanionState) {
+    if (state.liveLocalReply.isNotBlank()) Text(state.liveLocalReply, fontSize = 14.sp, color = Gold,
+        maxLines = 4, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+        modifier = Modifier.padding(top = 8.dp))
+    Text(state.activity, fontSize = 12.sp, color = Muted, modifier = Modifier.padding(top = 8.dp, bottom = 8.dp))
+    if (state.handoffText.isNotBlank()) Text(state.handoffText, color = Color(0xFF3AD4FF), modifier = Modifier.padding(8.dp))
+    if (state.liveLocalReply.isBlank()) state.messages.lastOrNull { it.optString("role") == "assistant" }?.let { reply ->
+        Text(reply.optString("text"), maxLines = 5, modifier = Modifier.padding(8.dp))
+    }
+}
+
 private fun inferenceStatus(state: CompanionState): String {
     val name = state.inferenceFamily.ifBlank { state.inferenceProfile }.ifBlank { "conversation model" }
     return when {
-        !state.connected -> "Jarvis is offline"
         state.inferenceLoading -> "Loading $name…"
         state.inferenceLoaded -> "Model loaded · $name"
-        else -> "Conversation model is not loaded on Jarvis"
+        else -> "Conversation model is not loaded on ${AnzuBranding.DISPLAY_NAME}"
     }
 }
 
@@ -451,7 +639,7 @@ private fun inferenceStatus(state: CompanionState): String {
     Box {
         TextButton(onClick = { expanded = true }) { Icon(Icons.Outlined.AutoAwesome, null, Modifier.size(16.dp)); Text("  ${state.selectedModel.uppercase()}  ▾") }
         DropdownMenu(expanded, { expanded = false }) {
-            DropdownMenuItem(text = { Text("Auto · Jarvis selects") }, onClick = { select("auto"); expanded = false })
+            DropdownMenuItem(text = { Text(stringResource(R.string.auto_anzu_selects)) }, onClick = { select("auto"); expanded = false })
             state.models.forEach { model ->
                 val extra = when {
                     model.optBoolean("active") -> " · loaded"
@@ -488,14 +676,16 @@ private fun inferenceStatus(state: CompanionState): String {
     }
 }
 
-@Composable private fun CompanionModelsSection(
+@Composable internal fun CompanionModelsSection(
     chrome: CompanionDeviceModelChrome,
     devicePack: DevicePackChromeState,
-    busy: Boolean,
+    state: CompanionState,
+    pickModelFile: () -> Unit,
 ) {
+    val busy = state.busy
     Text("Models (on-device)", fontSize = 20.sp, modifier = Modifier.padding(top = 18.dp))
     Text(
-        "When the Leader is unreachable, the companion can answer using a downloaded model pack (RFC-0108).",
+        "Download a model to chat on this phone without your desktop. You can also import a compatible model file; ANZU verifies it before use.",
         color = Muted,
         fontSize = 12.sp,
         modifier = Modifier.padding(bottom = 8.dp),
@@ -506,7 +696,13 @@ private fun inferenceStatus(state: CompanionState): String {
             Text(devicePack.selectedPackLabel.ifBlank { "No pack selected" }, fontWeight = FontWeight.Medium)
             Text(formatStorageBytes(devicePack.bytesOnDisk), color = Muted, fontSize = 12.sp)
             devicePack.error?.let { Text(it, color = Color(0xFFE8A87C), fontSize = 12.sp) }
-            if (devicePack.status == DevicePackStatus.DOWNLOADING && devicePack.downloadProgress != null) {
+            // RFC-0235: live stage, bytes, rate and Cancel/Resume for the selected pack, on top of the status line.
+            val selectedTransfer = devicePack.downloads[devicePack.selectedPackId]?.takeIf { it.stage != ModelDownloadStage.READY }
+            // The legacy bar and "N%" stay exactly as before; the transfer view then skips its own bar.
+            val legacyBar = devicePack.status == DevicePackStatus.DOWNLOADING && devicePack.downloadProgress != null
+            if (selectedTransfer != null) ModelTransferFeedback(selectedTransfer,
+                { chrome.cancelDownload(selectedTransfer.packId) }, { chrome.downloadPack(selectedTransfer.packId) }, showBar = !legacyBar)
+            if (legacyBar) {
                 LinearProgressIndicator(
                     progress = { devicePack.downloadProgress!!.coerceIn(0f, 1f) },
                     modifier = Modifier.fillMaxWidth(),
@@ -552,14 +748,27 @@ private fun inferenceStatus(state: CompanionState): String {
                     modifier = Modifier.weight(1f),
                 ) { Text("Delete pack") }
             }
+            OutlinedButton(
+                onClick = pickModelFile,
+                enabled = !busy && devicePack.status != DevicePackStatus.DOWNLOADING,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Load model from file (.gguf)") }
+            if (state.modelImportBusy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            if (state.modelImportMessage.isNotBlank()) Text(state.modelImportMessage, color = Muted, fontSize = 12.sp)
             if (!devicePack.nativeRuntimeBundled) {
                 Text(
-                    "On-device runtime not reported yet. D1 binds pack download/generation to this surface.",
+                    "This build has no on-device model runtime, so offline chat is unavailable.",
                     color = Muted,
                     fontSize = 11.sp,
                 )
             }
         }
+    }
+    // RFC-0235: every catalog model as a card with size, RAM need, install state and its own transfer.
+    if (devicePack.availablePacks.isNotEmpty()) {
+        Text("All models", fontSize = 16.sp, modifier = Modifier.padding(top = 14.dp, bottom = 6.dp))
+        ModelLibraryCards(devicePack.availablePacks, devicePack.selectedPackId, devicePack.downloads, busy,
+            chrome::selectPack, chrome::downloadPack, chrome::cancelDownload, showBar = { it.id != devicePack.selectedPackId })
     }
 }
 
@@ -585,7 +794,7 @@ private fun formatStorageBytes(bytes: Long): String {
     val ttsPacks = packs.filter { it.optString("role") == "tts" }
     Text("Voice (on-device)", fontSize = 20.sp, modifier = Modifier.padding(top = 18.dp))
     Text(
-        "Mode A/B fallback when the Leader is down. Online sessions still prefer host Kokoro / realtime voice (RFC-0140).",
+        "ANZU's own speech recognition and voice for when the desktop is unreachable. Without them, ANZU uses this phone's built-in speech engines. With the desktop connected, desktop voices are used.",
         color = Muted,
         fontSize = 12.sp,
         modifier = Modifier.padding(bottom = 8.dp),
@@ -640,9 +849,15 @@ private fun formatStorageBytes(bytes: Long): String {
                     }
                 }
             }
+            val selectedTtsId = model.voicePackManager.selectedTtsPackId()
+            ttsPacks.filter {
+                VoicePackCredit.shouldShow(it.optString("id"), selectedTtsId, model.voicePackManager.isPackInstalled(it.optString("id")))
+            }.forEach { pack ->
+                VoicePackCreditText(pack.optString("id"), pack.optString("attribution"), color = Muted, errorColor = ErrorText)
+            }
             Text(formatStorageBytes(model.voicePackManager.storageBytes()), color = Muted, fontSize = 12.sp)
             state.voicePackError.takeIf { it.isNotBlank() }?.let {
-                Text(it, color = Color(0xFFE8A87C), fontSize = 12.sp)
+                Text(it, color = ErrorText, fontSize = 12.sp)
             }
             if (state.voiceSttStatus == CompanionVoicePackStatus.DOWNLOADING ||
                 state.voiceTtsStatus == CompanionVoicePackStatus.DOWNLOADING ||
@@ -685,6 +900,27 @@ private fun formatStorageBytes(bytes: Long): String {
     }
 }
 
+@Composable private fun PhoneNotesSection(model: CompanionModel, state: CompanionState) {
+    Text("Notes on this phone", fontSize = 20.sp, modifier = Modifier.padding(top = 18.dp))
+    Text(
+        "Say \"take a note …\" or \"remember this …\" in Chat. Notes are encrypted on this phone and also sync to the desktop when it is back.",
+        color = Muted,
+        fontSize = 12.sp,
+        modifier = Modifier.padding(bottom = 8.dp),
+    )
+    if (state.notes.isEmpty()) Text("No notes yet.", color = Muted, fontSize = 12.sp)
+    state.notes.forEach { note ->
+        Card(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+            Row(Modifier.padding(start = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(note.optString("text"), Modifier.weight(1f).padding(vertical = 12.dp), fontSize = 14.sp)
+                IconButton(onClick = { model.deleteNote(note.getString("id")) }, enabled = !state.busy) {
+                    Icon(Icons.Outlined.DeleteOutline, "Delete note")
+                }
+            }
+        }
+    }
+}
+
 @Composable private fun InfoCard(title: String, text: String) {
     Card(Modifier.fillMaxWidth().padding(vertical = 6.dp)) { Column(Modifier.padding(18.dp)) { Text(title, fontWeight = FontWeight.SemiBold); Text(text, color = Muted, fontSize = 13.sp, modifier = Modifier.padding(top = 8.dp)) } }
 }
@@ -699,7 +935,7 @@ private fun formatStorageBytes(bytes: Long): String {
         try {
             studio = model.fetchStudioStatus()
         } catch (error: Exception) {
-            loadError = error.message ?: "Could not reach Jarvis."
+            loadError = error.message ?: "Could not reach ANZU."
             if (studio == null) {
                 val fallback = state.capabilities.optJSONObject("studio")
                 if (fallback != null && fallback.length() > 0) studio = fallback
@@ -749,7 +985,7 @@ private fun formatStorageBytes(bytes: Long): String {
         if (!available) {
             InfoCard(
                 "Generation",
-                "Creative tools stay read-only until Jarvis reports studio.available=true. No local preview engine runs on the phone.",
+                stringResource(R.string.studio_wait_for_anzu),
             )
         }
         Button(
@@ -758,7 +994,7 @@ private fun formatStorageBytes(bytes: Long): String {
             modifier = Modifier.padding(top = 8.dp),
         ) { Text(if (refreshing) "Refreshing…" else "Refresh status") }
         if (!state.connected) {
-            Text("Connect on the More tab to load live studio status from Jarvis.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
+            Text(CompanionMode.desktopOnlyNotice(DesktopFeature.STUDIO), color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
         }
     }
 }
@@ -797,6 +1033,8 @@ private fun formatStorageBytes(bytes: Long): String {
 }
 
 @Composable private fun CodingDecisionCard(decision: JSONObject, model: CompanionModel) {
+    val current by model.state.collectAsStateWithLifecycle()
+    val canAct = PhoneUiAvailability.desktopActionsEnabled(current.connected, current.busy)
     var responding by remember { mutableStateOf(false) }
     var resolution by remember(decision.optString("id")) { mutableStateOf("") }
     Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = Color(0xFF242018))) {
@@ -804,22 +1042,24 @@ private fun formatStorageBytes(bytes: Long): String {
             Text("CODING DECISION", color = Gold, fontSize = 10.sp)
             Text(decision.optString("title"), fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 8.dp))
             Text(decision.optString("detail"), color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
-            TextButton(onClick = { responding = true }) { Text("Respond") }
+            TextButton(onClick = { responding = true }, enabled = canAct) { Text("Respond") }
         }
     }
     if (responding) AlertDialog(
         onDismissRequest = { responding = false },
         title = { Text("Resolve coding decision") },
-        text = { OutlinedTextField(resolution, { resolution = it.take(2000) }, label = { Text("Instructions for Jarvis") }, minLines = 3) },
+        text = { OutlinedTextField(resolution, { resolution = it.take(2000) }, label = { Text(stringResource(R.string.instructions_for_anzu)) }, minLines = 3) },
         confirmButton = { TextButton(onClick = {
             responding = false
             model.resolveCodingDecision(decision.getString("id"), resolution.trim())
-        }, enabled = resolution.isNotBlank()) { Text("Resolve") } },
+        }, enabled = canAct && resolution.isNotBlank()) { Text("Resolve") } },
         dismissButton = { TextButton(onClick = { responding = false }) { Text("Cancel") } },
     )
 }
 
 @Composable private fun TaskCard(task: JSONObject, model: CompanionModel) {
+    val current by model.state.collectAsStateWithLifecycle()
+    val canAct = PhoneUiAvailability.desktopActionsEnabled(current.connected, current.busy)
     var expanded by remember { mutableStateOf(false) }
     Card(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp)) {
         Text(task.optString("status").uppercase() + if (task.optBoolean("stale")) " · NO RECENT PROGRESS" else "", color = Gold, fontSize = 10.sp)
@@ -830,13 +1070,13 @@ private fun formatStorageBytes(bytes: Long): String {
             Text("Approval required", color = Gold, modifier = Modifier.padding(top = 12.dp))
             Text(approval.optString("action"), fontSize = 12.sp)
             Row {
-                TextButton(onClick = { model.approve(task.getString("id"), approval.getString("token"), true) }) { Text("Approve this action") }
-                TextButton(onClick = { model.approve(task.getString("id"), approval.getString("token"), false) }) { Text("Reject") }
+                TextButton(onClick = { model.approve(task.getString("id"), approval.getString("token"), true) }, enabled = canAct) { Text("Approve this action") }
+                TextButton(onClick = { model.approve(task.getString("id"), approval.getString("token"), false) }, enabled = canAct) { Text("Reject") }
             }
         }
         Row {
             TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "Less" else "Activity") }
-            if (task.optString("status") in listOf("queued", "running", "waiting")) TextButton(onClick = { model.cancel(task.getString("id")) }) { Text("Cancel") }
+            if (task.optString("status") in listOf("queued", "running", "waiting")) TextButton(onClick = { model.cancel(task.getString("id")) }, enabled = canAct) { Text("Cancel") }
         }
         if (expanded) { task.optJSONArray("events")?.objects()?.takeLast(8)?.forEach { Text(it.optString("title"), fontSize = 12.sp, modifier = Modifier.padding(vertical = 3.dp)) }; if (task.optString("result").isNotEmpty()) Text(task.optString("result"), fontSize = 13.sp) }
     } }
@@ -847,13 +1087,19 @@ private fun formatStorageBytes(bytes: Long): String {
     state: CompanionState,
     deviceChrome: CompanionDeviceModelChrome,
     devicePack: DevicePackChromeState,
+    accessLock: AppAccessLock,
+    secureScreen: SecureScreen,
+    pickModelFile: () -> Unit,
     openPairingScanner: Boolean = false,
+    onOffgrid: () -> Unit = {},
+    onNotices: () -> Unit = {},
     onPairingScannerConsumed: () -> Unit = {},
 ) {
     var endpoint by remember { mutableStateOf(model.api.endpoint) }
     var pin by remember { mutableStateOf(model.api.pin) }
     var pairingCode by remember { mutableStateOf(model.api.invitation) }
     var scannerOpen by remember { mutableStateOf(false) }
+    var manualPairing by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     var scanError by remember { mutableStateOf<String?>(null) }
     var schedulePrompt by remember { mutableStateOf("") }
     var whenText by remember { mutableStateOf(LocalDateTime.now().plusHours(1).withSecond(0).withNano(0).toString()) }
@@ -876,9 +1122,20 @@ private fun formatStorageBytes(bytes: Long): String {
         }
     }
     LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item { Text("Settings", style = MaterialTheme.typography.headlineMedium) }
+        item { PhoneSettingsSection("Phone model", "Download, import, or choose a local model", initiallyOpen = devicePack.status != DevicePackStatus.READY) {
+            CompanionModelsSection(deviceChrome, devicePack, state, pickModelFile)
+        } }
+        item { PhoneSettingsSection("Privacy and app lock", "Screenshots and access protection") {
+            AppAccessSettings(accessLock)
+            SecureScreenSettings(secureScreen)
+        } }
         item {
+            PhoneSettingsSection("Desktop connection", if (state.connected) "Connected to ANZU desktop" else "Scan a QR to pair your PC", initiallyOpen = model.api.deviceId.isEmpty()) {
             Text("Connection", fontSize = 25.sp, modifier = Modifier.padding(vertical = 12.dp))
-            OutlinedTextField(endpoint, { endpoint = it }, label = { Text("Jarvis HTTPS endpoint") }, modifier = Modifier.fillMaxWidth())
+            TextButton(onClick = { manualPairing = !manualPairing }) { Text(if (manualPairing) "Hide manual setup" else "Enter connection details manually") }
+            if (manualPairing) {
+            OutlinedTextField(endpoint, { endpoint = it }, label = { Text(stringResource(R.string.anzu_https_endpoint)) }, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(pin, { pin = it }, label = { Text("Server fingerprint") }, modifier = Modifier.fillMaxWidth())
             if (model.api.deviceId.isEmpty()) OutlinedTextField(
                 pairingCode,
@@ -888,6 +1145,7 @@ private fun formatStorageBytes(bytes: Long): String {
                 keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.NumberPassword),
                 modifier = Modifier.fillMaxWidth(),
             )
+            }
             if (model.api.deviceId.isEmpty()) {
                 Button(
                     onClick = { requestScanner() },
@@ -897,17 +1155,18 @@ private fun formatStorageBytes(bytes: Long): String {
                 scanError?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp) }
             }
             Button(onClick = { model.pair(endpoint, pin, pairingCode) },
-                enabled = !state.busy && (model.api.deviceId.isNotEmpty() || CompanionCodeValidator.isComplete(pairingCode))) {
-                Text(if (model.api.deviceId.isEmpty()) "Pair with Jarvis" else "Connect / check approval")
+                enabled = !state.busy && ((model.api.deviceId.isNotEmpty() && !manualPairing) || PhoneUiAvailability.manualPairingReady(endpoint, pin, pairingCode, paired = model.api.deviceId.isNotEmpty()))) {
+                Text(if (model.api.deviceId.isEmpty()) stringResource(R.string.pair_with_anzu) else "Connect / check approval")
             }
             Text("Phone fingerprint: ${model.api.fingerprint().chunked(8).joinToString(" ")}", color = Muted, fontSize = 11.sp)
-            Text("Confirm this fingerprint on your Jarvis desktop to finish pairing.", color = Muted, fontSize = 12.sp)
+            Text(stringResource(R.string.confirm_fingerprint_anzu_desktop), color = Muted, fontSize = 12.sp)
+            }
         }
 
         if (scannerOpen) item {
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Scan the pairing QR shown on your Jarvis desktop", fontWeight = FontWeight.Medium)
+                    Text(stringResource(R.string.scan_pairing_qr_anzu_desktop), fontWeight = FontWeight.Medium)
                     PairingQrScanner(
                         onScanned = { value ->
                             runCatching { CompanionPairingQrParser.parse(value) }
@@ -923,7 +1182,7 @@ private fun formatStorageBytes(bytes: Long): String {
                                         invitation.endpoints,
                                     )
                                 }
-                                .onFailure { error -> scanError = error.message ?: "That QR code is not a valid Jarvis pairing invitation." }
+                                .onFailure { error -> scanError = error.message ?: "That QR code is not a valid ANZU pairing invitation." }
                         },
                         onDismiss = { scannerOpen = false },
                     )
@@ -933,9 +1192,24 @@ private fun formatStorageBytes(bytes: Long): String {
         }
 
         item {
+            PhoneSettingsSection("WhatsApp", "Desktop contact integration", initiallyOpen = false) {
+            var contactReady by remember { mutableStateOf(false) }
+            var contactStatus by remember { mutableStateOf("Connect your desktop and set up WhatsApp there first.") }
+            LaunchedEffect(state.connected) {
+                contactReady = false
+                if (state.connected) {
+                    runCatching { model.api.json("/whatsapp/contact") }
+                        .onSuccess { contact ->
+                            contactReady = contact.optBoolean("available")
+                            contactStatus = if (contactReady) "Your desktop WhatsApp contact is ready to save."
+                                else contact.optString("reason", "Set up WhatsApp on your desktop first.")
+                        }
+                        .onFailure { contactStatus = "Could not check the desktop WhatsApp contact. Reopen this section to retry." }
+                }
+            }
             Text("WhatsApp", fontSize = 20.sp, modifier = Modifier.padding(top = 18.dp))
             Text(
-                "Save Jarvis as a WhatsApp contact on this phone so you can message the linked desktop session.",
+                stringResource(R.string.whatsapp_save_anzu),
                 color = Muted,
                 fontSize = 12.sp,
             )
@@ -951,20 +1225,36 @@ private fun formatStorageBytes(bytes: Long): String {
                     ) model.addJarvisWhatsAppContact()
                     else contactsPermission.launch(Manifest.permission.WRITE_CONTACTS)
                 },
-                enabled = state.connected && !state.busy,
-            ) { Text("Add Jarvis on WhatsApp") }
+                enabled = state.connected && !state.busy && contactReady,
+            ) { Text(stringResource(R.string.add_anzu_on_whatsapp)) }
+            Text(contactStatus, color = Muted, fontSize = 12.sp)
+            if (!state.connected) Text(CompanionMode.desktopOnlyNotice(DesktopFeature.WHATSAPP), color = Muted, fontSize = 12.sp)
+            }
         }
 
         item {
+            PhoneSettingsSection("Notifications and calls", if (state.connected) "Desktop notifications and calls" else "Requires a desktop connection", initiallyOpen = false) {
             Text("Notifications & calls", fontSize = 20.sp, modifier = Modifier.padding(top = 18.dp))
             val device = state.capabilities.optJSONObject("device")
             Row(verticalAlignment = Alignment.CenterVertically) { Text("Task notifications", Modifier.weight(1f)); Switch(device?.optBoolean("notifications") == true, { model.preferences(it, device?.optBoolean("critical_calls") == true) }, enabled = state.connected) }
             Row(verticalAlignment = Alignment.CenterVertically) { Text("Calls for critical events", Modifier.weight(1f)); Switch(device?.optBoolean("critical_calls") == true, { model.preferences(device?.optBoolean("notifications") == true, it) }, enabled = state.connected) }
-            if (state.capabilities.optJSONObject("calls")?.optBoolean("push_configured") != true) Text("Background push needs the Jarvis push service configured.", color = Muted, fontSize = 12.sp)
+            if (!state.connected) Text(CompanionMode.desktopOnlyNotice(DesktopFeature.NOTIFICATIONS), color = Muted, fontSize = 12.sp)
+            else if (state.capabilities.optJSONObject("calls")?.optBoolean("push_configured") != true) Text(stringResource(R.string.push_needs_anzu_service), color = Muted, fontSize = 12.sp)
+            }
         }
-        item { CompanionModelsSection(deviceChrome, devicePack, state.busy) }
-        item { CompanionVoicePacksSection(model, state) }
+        item { PhoneSettingsSection("Memory and speed", "Projects, saved instructions, and quick answers") { PhoneMemorySettings(model) } }
+        item { PhoneSettingsSection("Notes", "Notes saved on this phone") { PhoneNotesSection(model, state) } }
+        item { PhoneSettingsSection("Voice language", "Recognition language and speech output") { VoiceLanguageSettings(model, state) } }
+        item { PhoneSettingsSection("Offline voice", "Download speech recognition and voice packs") { CompanionVoicePacksSection(model, state) } }
+        item { PhoneSettingsSection("Offgrid", "Offline maps, chat, and reference packs") {
+            OutlinedButton(onClick = onOffgrid) { Text("Configure Offgrid tab") }
+            OutlinedButton(onClick = onNotices) { Text("Notifications & connection status") }
+        } }
+        item { PhoneSettingsSection("Downloads", "Manage downloaded models and content") { DownloadedContentSection(model) } }
+        item { PhoneSettingsSection("Assistant and app control", "Voice activation and saved app permissions") { AssistantSettings(model) } }
+
         item {
+            PhoneSettingsSection("Voice and appearance", "Persona, presence, and desktop voices", initiallyOpen = false) {
             Text("Voice & presence", fontSize = 20.sp, modifier = Modifier.padding(top = 18.dp))
             Text("Presence", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -976,12 +1266,13 @@ private fun formatStorageBytes(bytes: Long): String {
                 OutlinedButton(onClick = { model.previewVoice(state.selectedVoice) },
                     enabled = state.connected && state.selectedVoice.isNotEmpty() && !state.busy) { Text("Preview voice") }
             }
+            if (!state.connected) Text(CompanionMode.desktopOnlyNotice(DesktopFeature.DESKTOP_VOICES), color = Muted, fontSize = 12.sp)
             val voice = state.capabilities.optJSONObject("voice")
-            Text("Speech recognition · ${if (voice?.optBoolean("stt_ready") == true) "ready" else "unavailable"}  ·  Speech output · ${if (voice?.optBoolean("tts_ready") == true) "ready" else "unavailable"}",
+            if (state.connected) Text("Speech recognition · ${if (voice?.optBoolean("stt_ready") == true) "ready" else "unavailable"}  ·  Speech output · ${if (voice?.optBoolean("tts_ready") == true) "ready" else "unavailable"}",
                 color = Muted, fontSize = 12.sp)
-            Text(
+            if (state.connected) Text(
                 if (voice?.optBoolean("realtime") == true) "Realtime duplex voice is available over pinned TLS. Clip STT/TTS remains the fallback."
-                else "Audio is processed by your paired Jarvis host and transported through pinned TLS.",
+                else stringResource(R.string.audio_via_paired_anzu),
                 color = Muted, fontSize = 11.sp, modifier = Modifier.padding(top = 6.dp),
             )
             if (state.onDeviceVoiceActive) {
@@ -990,35 +1281,51 @@ private fun formatStorageBytes(bytes: Long): String {
             state.voiceRouteBanner?.let {
                 Text(it, color = Color(0xFFE8A87C), fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
             }
+            }
         }
         item {
+            PhoneSettingsSection("Desktop schedules", if (state.connected) "Create a desktop schedule" else "Connect your desktop to create a schedule", initiallyOpen = editingSchedule != null) {
             Text("Schedules", fontSize = 20.sp, modifier = Modifier.padding(top = 18.dp))
-            OutlinedTextField(schedulePrompt, { schedulePrompt = it }, label = { Text("What should Jarvis do?") }, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(schedulePrompt, { schedulePrompt = it }, label = { Text(stringResource(R.string.what_should_anzu_do)) }, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(whenText, { whenText = it }, label = { Text("Local date/time · YYYY-MM-DDTHH:MM") }, modifier = Modifier.fillMaxWidth())
             Row { listOf("once", "daily", "weekly").forEach { value -> FilterChip(recurrence == value, { recurrence = value }, { Text(value) }, modifier = Modifier.padding(end = 6.dp)) } }
             Button(onClick = { runCatching { LocalDateTime.parse(whenText).atZone(ZoneId.systemDefault()) }.onSuccess {
                 model.schedule(editingSchedule, schedulePrompt, it, recurrence)
                 editingSchedule = null
-            } }, enabled = state.connected && schedulePrompt.isNotBlank()) { Text(if (editingSchedule == null) "Schedule on Jarvis" else "Save schedule") }
+            } }, enabled = PhoneUiAvailability.desktopActionsEnabled(state.connected, state.busy) && schedulePrompt.isNotBlank()) { Text(if (editingSchedule == null) stringResource(R.string.schedule_on_anzu) else "Save schedule") }
+            if (!state.connected) Text(CompanionMode.desktopOnlyNotice(DesktopFeature.SCHEDULES), color = Muted, fontSize = 12.sp)
             if (editingSchedule != null) TextButton(onClick = { editingSchedule = null; schedulePrompt = "" }) { Text("Cancel editing") }
+            }
         }
         items(state.schedules) { schedule -> Card(Modifier.fillMaxWidth()) { Column(Modifier.padding(14.dp)) {
             Text(schedule.optString("prompt"))
             val next = runCatching { java.time.Instant.ofEpochSecond(schedule.getLong("next_run")).atZone(ZoneId.systemDefault()).toLocalDateTime() }.getOrNull()
             Text("${schedule.optString("recurrence")} · ${if (schedule.optBoolean("enabled")) "scheduled" else "paused / complete"}${next?.let { " · $it" } ?: ""}", color = Muted)
             Row {
-                TextButton(onClick = {
+                TextButton(enabled = PhoneUiAvailability.desktopActionsEnabled(state.connected, state.busy), onClick = {
                     editingSchedule = schedule.getString("id")
                     schedulePrompt = schedule.optString("prompt")
                     recurrence = schedule.optString("recurrence", "once")
                     next?.let { whenText = it.withSecond(0).withNano(0).toString() }
                 }) { Text("Edit") }
-                if (schedule.optBoolean("enabled")) TextButton(onClick = { model.pauseSchedule(schedule.getString("id")) }) { Text("Pause") }
-                else TextButton(onClick = { model.resumeSchedule(schedule.getString("id")) }) { Text("Resume") }
+                if (schedule.optBoolean("enabled")) TextButton(onClick = { model.pauseSchedule(schedule.getString("id")) }, enabled = PhoneUiAvailability.desktopActionsEnabled(state.connected, state.busy)) { Text("Pause") }
+                else TextButton(onClick = { model.resumeSchedule(schedule.getString("id")) }, enabled = PhoneUiAvailability.desktopActionsEnabled(state.connected, state.busy)) { Text("Resume") }
             }
         } } }
         item { Text("Call history", fontSize = 20.sp, modifier = Modifier.padding(top = 18.dp)) }
-        items(state.calls) { call -> InfoCard("Jarvis · ${call.optString("state")}", call.optString("direction")) }
+        items(state.calls) { call -> InfoCard("${AnzuBranding.DISPLAY_NAME} · ${call.optString("state")}", call.optString("direction")) }
+        item {
+            Text(stringResource(R.string.about), fontSize = 20.sp, modifier = Modifier.padding(top = 18.dp))
+            SponsorCreditRow()
+        }
+        item {
+            PhoneSettingsSection(
+                stringResource(R.string.licenses),
+                stringResource(R.string.licenses_summary),
+            ) {
+                LicenseScreen(color = Muted, errorColor = ErrorText)
+            }
+        }
         item { Spacer(Modifier.height(20.dp)) }
     }
 }

@@ -23,12 +23,63 @@ jobs:
           cache: pip
           cache-dependency-path: backend/requirements.txt
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Chrome connector protocol and revocation tests
+        run: npm --prefix extensions/chrome test
+
       - name: Install Linux test dependencies
         shell: bash
         run: |
           python -m pip install --upgrade pip
           grep -Ev '^(pywinauto|pywin32|comtypes)' backend/requirements.txt > /tmp/requirements-linux.txt
           python -m pip install -r /tmp/requirements-linux.txt
+
+      - name: Cache pinned RE toolchain downloads
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/re-tools/downloads
+          key: re-tools-${{ hashFiles('backend/app/reverse_engineering/engine-lock.json') }}
+
+      - name: Provision pinned JDK 21, apktool and jadx (SHA-256 verified against engine-lock.json)
+        shell: bash
+        run: python .github/scripts/fetch_re_toolchain.py "$RUNNER_TEMP/re-tools"
+
+      - name: Run RFC-0207 APK sidecar tests with the real toolchain (no skips allowed)
+        shell: bash
+        run: |
+          python -m pytest -q -rs tests/test_rfc0207_apk_sidecar.py tests/test_rfc0207_obfuscation.py tests/test_rfc0207_obfuscation_step.py tests/test_ci_re_toolchain.py | tee "$RUNNER_TEMP/apk-tests.txt"
+          if grep -q SKIPPED "$RUNNER_TEMP/apk-tests.txt"; then
+            echo "::error::RFC-0207 real-toolchain tests were skipped"
+            exit 1
+          fi
+
+      - name: Install 7-Zip for the RFC-0198 LTA archive tests
+        shell: bash
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q p7zip-full
+          7z i | head -3
+
+      - name: Run RFC-0198 LTA protected-folder tests with real OpenSSL and 7-Zip (no skips allowed)
+        shell: bash
+        run: |
+          python -m pytest -v -rs tests/test_rfc0198_lta_protected_folder.py | tee "$RUNNER_TEMP/lta-tests.txt"
+          if grep -q SKIPPED "$RUNNER_TEMP/lta-tests.txt"; then
+            echo "::error::RFC-0198 LTA real-tool tests were skipped"
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies for presence suites
+        run: npm --prefix frontend ci
 
       - name: Run model and security regression tests
         run: |
@@ -38,11 +89,15 @@ jobs:
             tests/test_runtime_profiles.py \
             tests/test_security_gates.py \
             tests/test_nkeep_context.py \
-            tests/test_tool_exposure.py
+            tests/test_tool_exposure.py \
+            tests/test_keep_warm_idle_unload.py \
+            tests/test_rfc0242_keep_warm_contract.py
 
-      - name: Run full backend suite (baseline report)
-        continue-on-error: true
-        run: python -m pytest -q
+      - name: Run full backend suite
+        run: python -m pytest -q -rs
+
+      - name: Manager JS MIME type tests (RFC-0229 S1)
+        run: python -m pytest -q -rs tests/test_rfc0229_manager_js_mime.py
 
   frontend-build:
     runs-on: ubuntu-latest
@@ -64,3 +119,78 @@ jobs:
 
       - name: Build frontend
         run: npm run build
+
+      - name: Companion pairing recovery tests
+        run: npm run test:companion-pairing-recovery
+
+      - name: Remote access helper tests (RFC-0215)
+        run: npm run test:companion-remote-access
+
+      - name: HexStrike granted-only autostart tests
+        run: npm run test:hexstrike-autostart
+
+      - name: Node model dropdown identity tests (RFC-0244)
+        run: node --experimental-strip-types --test node-model-options.test.mjs
+
+      - name: HUD model menu status tests (RFC-0244 restore)
+        run: npm run test:hud-model-menu
+
+      - name: Persona morph hook tests (RFC-0218 S5)
+        run: npm run test:persona-morph-hook
+
+      - name: Manager control feedback tests (RFC-0229 S1)
+        run: npm run test:manager-controls
+
+      - name: Chat appearance compact/classic tests (RFC-0243)
+        run: npm run test:chat-appearance
+
+      - name: Keep warm HUD tests (keep-warm ticket)
+        run: npm run test:keep-warm-hud
+
+      - name: Running models contrast and dismiss tests
+        run: npm run test:running-models-contrast
+
+  installer-compile:
+    name: installer-compile
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Inno Setup 6.7.3
+        shell: pwsh
+        run: |
+          # Chocolatey's innosetup package is 6.7.1. The nightly uses 6.7.3,
+          # which is the compiler that rejected NativeInt, so pin that release.
+          $setup = Join-Path $env:RUNNER_TEMP "innosetup-6.7.3.exe"
+          Invoke-WebRequest -Uri "https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe" -OutFile $setup
+          $dest = "C:\InnoSetup"
+          Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$dest" -Wait
+          if (-not (Test-Path -LiteralPath "$dest\ISCC.exe")) { throw "ISCC.exe missing after Inno Setup 6.7.3 install" }
+
+      - name: Stub payloads the compile check does not ship
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path frontend/dist | Out-Null
+          if (-not (Test-Path -LiteralPath frontend/dist/index.html)) {
+            Set-Content -LiteralPath frontend/dist/index.html -Value '<!doctype html><html><body>compile-check</body></html>'
+          }
+
+      - name: Compile Jarvis.iss
+        shell: pwsh
+        run: |
+          $iscc = "C:\InnoSetup\ISCC.exe"
+          if (-not (Test-Path -LiteralPath $iscc)) { throw "ISCC.exe not found at $iscc" }
+          Write-Host "ISCC $((Get-Item -LiteralPath $iscc).VersionInfo.FileVersion) at $iscc"
+          & $iscc `
+            /DSkipBootstrapModel=1 `
+            /DSkipFrontModel=1 `
+            /DSkipVoicePack=1 `
+            /DSkipDesktopShell=1 `
+            /DInstallerCompileCheck=1 `
+            "/O$env:RUNNER_TEMP\anzu-setup" `
+            installer\windows\Jarvis.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          $exe = Join-Path $env:RUNNER_TEMP "anzu-setup\AnzuSetup.exe"
+          if (-not (Test-Path -LiteralPath $exe)) { throw "ISCC did not write $exe" }
+          Write-Host "Compiled $exe ($((Get-Item -LiteralPath $exe).Length) bytes)"

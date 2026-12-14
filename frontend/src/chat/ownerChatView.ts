@@ -37,7 +37,7 @@ export function useShowWorkPreference(): [boolean, (showWork: boolean) => void] 
 }
 
 const HIDDEN_WORK_TITLES = new Set(["Model is thinking", "Reasoning complete", "Thinking"])
-const HIDDEN_WORK_KINDS = new Set(["assistant_delta", "chat_tts"])
+const HIDDEN_WORK_KINDS = new Set(["assistant_delta", "chat_tts", "replace_previous_text"])
 
 export type ModelLaneLine = {
   lane: string
@@ -72,17 +72,6 @@ export function filterModelLaneEvents(events: OwnerChatEvent[]): ModelLaneLine[]
   }
   return lines
 }
-const DEEPER_RESULT_LABEL = "Deeper result"
-
-export function mergeAssistantTexts(front: string, worker: string): string {
-  const left = (front || "").trim()
-  const right = (worker || "").trim()
-  if (!left) return right
-  if (!right || left === right || right.startsWith(left) || left.includes(right)) return right || left
-  if (left.toLowerCase().includes(DEEPER_RESULT_LABEL.toLowerCase())) return `${left}\n\n${right}`
-  return `${left}\n\n${DEEPER_RESULT_LABEL}\n${right}`
-}
-
 /** Events suitable for the work / details panel (drops noisy model heartbeat). */
 export function filterWorkEvents(events: OwnerChatEvent[]): OwnerChatEvent[] {
   return events.filter(
@@ -209,6 +198,7 @@ export function visibleChatTurns(input: {
   messages?: { role: string; content: string }[] | null
   pending?: string[]
   liveAssistant?: string | null
+  liveReplaced?: boolean
 }): ChatTurn[] {
   const turns: ChatTurn[] = []
   const fromApi = (input.messages || []).filter((item) => item.role === "user" || item.role === "assistant")
@@ -224,10 +214,12 @@ export function visibleChatTurns(input: {
         if (!publicText && !split.internal) continue
         if (last && last.role === role) {
           if (last.content === publicText && last.internal === split.internal) continue
-          last.content = mergeAssistantTexts(last.content, publicText)
-          last.public = last.content
-          last.internal = [last.internal, split.internal].filter(Boolean).join("\n") || undefined
-          continue
+          // chat_turns.merge_consecutive_assistant_turns is the only merge.
+          // A second client algorithm dropped corrections the server keeps.
+          if (last.content === publicText) {
+            last.internal = [last.internal, split.internal].filter(Boolean).join("\n") || undefined
+            continue
+          }
         }
         turns.push({ role, content: publicText, public: publicText, internal: split.internal || undefined })
         continue
@@ -251,9 +243,11 @@ export function visibleChatTurns(input: {
     const last = turns[turns.length - 1]
     if (!last || last.role === "user") {
       turns.push({ role: "assistant", content: live, public: live })
-    } else if (last.role === "assistant" && live.startsWith(last.content) && live !== last.content) {
-      last.content = live
-      last.public = live
+    } else if (last.role === "assistant" && live !== last.content) {
+      if (input.liveReplaced || live.startsWith(last.content)) {
+        last.content = live
+        last.public = live
+      }
     }
   }
   const knownUsers = new Set(turns.filter((item) => item.role === "user").map((item) => item.content))
@@ -330,31 +324,61 @@ function frontEventText(event: { kind?: string; detail?: string }): string {
   return ""
 }
 
+export function applyLiveAssistantEvent(
+  acc: string,
+  event: { kind?: string; detail?: string },
+): { text: string; replaced: boolean } {
+  if (event.kind === "owner_turn_started") return { text: "", replaced: false }
+  if ((event.kind || "") === "replace_previous_text") {
+    return { text: event.detail || "", replaced: true }
+  }
+  const chunk = frontEventText(event)
+  if (!chunk) return { text: acc, replaced: false }
+  if (event.kind === "front_response_completed") return { text: chunk, replaced: false }
+  return { text: acc + chunk, replaced: false }
+}
+
+export function reduceLiveAssistantEvents(
+  events: { kind?: string; detail?: string }[],
+): { text: string; replaced: boolean } {
+  let text = ""
+  let replaced = false
+  for (const event of events) {
+    const next = applyLiveAssistantEvent(text, event)
+    text = next.text
+    replaced = event.kind === "owner_turn_started" ? false : replaced || next.replaced
+  }
+  return { text, replaced }
+}
+
 /** Live first-token preview from the task event stream (front lane + worker). */
-export function useLiveAssistantPreview(taskId: string, running: boolean): string {
-  const [text, setText] = useState("")
+export function useLiveAssistantPreview(
+  taskId: string,
+  running: boolean,
+  turnKey = "",
+): { text: string; replaced: boolean } {
+  const [preview, setPreview] = useState({ taskId: "", turnKey: "", text: "", replaced: false })
   useEffect(() => {
     if (!taskId || !running) {
       return
     }
     let acc = ""
-    const stream = new EventSource(getAuthUrl(`/api/tasks/${encodeURIComponent(taskId)}/events`))
+    let replaced = false
+    const stream = new EventSource(getAuthUrl(`/api/tasks/${encodeURIComponent(taskId)}/events?current_turn=true`))
     stream.onmessage = (message) => {
       try {
         const event = JSON.parse(message.data) as { kind?: string; detail?: string }
-        const chunk = frontEventText(event)
-        if (!chunk) return
-        if (event.kind === "front_response_completed") {
-          acc = chunk
-        } else {
-          acc += chunk
-        }
-        setText(acc)
+        const next = applyLiveAssistantEvent(acc, event)
+        if (next.text === acc && !next.replaced && event.kind !== "owner_turn_started") return
+        acc = next.text
+        replaced = event.kind === "owner_turn_started" ? false : replaced || next.replaced
+        setPreview({ taskId, turnKey, text: acc, replaced })
       } catch {
         // Keep the last good preview.
       }
     }
     return () => stream.close()
-  }, [taskId, running])
-  return running ? text : ""
+  }, [taskId, running, turnKey])
+  return running && preview.taskId === taskId && preview.turnKey === turnKey
+    ? preview : { text: "", replaced: false }
 }
