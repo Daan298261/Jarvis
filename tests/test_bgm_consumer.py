@@ -80,4 +80,3 @@ def test_bgm_fails_closed_for_model_state_and_nonlocal_provider(consumer):
     manager.provider.base_url = "https://example.org/v1"
     assert client.post(ROOT + "/chat/completions", json=MESSAGE, headers=KEY).status_code == 409
     manager.provider.chat.assert_not_called()
-

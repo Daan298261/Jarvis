@@ -106,4 +106,3 @@ async def bgm_chat_completion(body: Completion):
             "index": 0, "message": {"role": "assistant", "content": result.content}, "finish_reason": "stop",
         }],
     }
-
