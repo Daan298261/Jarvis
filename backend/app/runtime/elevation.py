@@ -231,7 +231,7 @@ def prompt_windows_uac() -> dict[str, object]:
         rc = int(ctypes.windll.shell32.ShellExecuteW(None, "runas", "powershell.exe", params, root, 1))
     except Exception as exc:  # noqa: BLE001 — UAC UI is best-effort
         invalidate_logon_task_cache()
-        return {**snapshot(force=True), "ok": False, "prompted": False, "detail": str(exc)[:240]}
+        return {**snapshot(force=True), "ok": False, "prompted": False, "detail": "Windows could not show the administrator prompt."}
     prompted = rc > 32
     # Owner may approve registration; drop stale negative cache then rebuild.
     invalidate_logon_task_cache()

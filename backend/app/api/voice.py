@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 import asyncio
+import logging
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import JSONResponse, Response
@@ -92,9 +93,9 @@ async def voice_listen(audio: UploadFile = File(...), autonomy: str | None = For
     except VoiceSTTError as exc:
         return await _stt_error_response(exc)
     except RuntimeError as exc:
-        status = await asyncio.to_thread(voice_status)
+        logging.getLogger(__name__).warning("Speech recognition failed (%s)", type(exc).__name__)
         return await _stt_error_response(
-            VoiceSTTError(str(exc), code="stt_failed", install_hint=status.get("install_hint") or "")
+            VoiceSTTError("Speech recognition could not complete.", code="stt_failed")
         )
     IDLE_UNLOAD.touch()  # an owner-started task is a real owner turn: lifts the hold before it loads
     task = await AGENT.create_task(transcript, autonomy)
@@ -115,9 +116,9 @@ async def voice_transcribe(audio: UploadFile = File(...)):
     except VoiceSTTError as exc:
         return await _stt_error_response(exc)
     except RuntimeError as exc:
-        status = await asyncio.to_thread(voice_status)
+        logging.getLogger(__name__).warning("Speech recognition failed (%s)", type(exc).__name__)
         return await _stt_error_response(
-            VoiceSTTError(str(exc), code="stt_failed", install_hint=status.get("install_hint") or "")
+            VoiceSTTError("Speech recognition could not complete.", code="stt_failed")
         )
     return {"transcript": transcript}
 
@@ -140,7 +141,8 @@ async def voice_speak(body: SpeakIn):
     except SpeechRefused:
         return Response(status_code=204)
     except RuntimeError as exc:
-        raise HTTPException(503, str(exc)) from exc
+        logging.getLogger(__name__).warning("Speech synthesis failed (%s)", type(exc).__name__)
+        raise HTTPException(503, "Speech synthesis could not complete.") from exc
     duration_ms = (time.perf_counter() - started) * 1000
     return Response(
         content=result.audio,

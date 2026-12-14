@@ -510,7 +510,7 @@ def apply_undo(
                     }
                 try:
                     run_exec(child)
-                except UndoNotImplementedError as exc:
+                except UndoNotImplementedError:
                     store["audit"].append(
                         {
                             "id": uuid.uuid4().hex,
@@ -518,22 +518,22 @@ def apply_undo(
                             "kind": "undo_not_implemented",
                             "record_id": record_id,
                             "child_id": child["id"],
-                            "reason": str(exc),
+                            "reason": "The saved operation does not support undo.",
                         }
                     )
                     _save(store)
                     return {
                         "status": "not_implemented",
                         "record_id": record_id,
-                        "reason": str(exc),
+                        "reason": "The saved operation does not support undo.",
                         "children": results,
                         "preview": describe_undo(record_id),
                     }
-                except UndoConflictError as exc:
+                except UndoConflictError:
                     child["status"] = "conflict"
-                    child["conflict"] = str(exc)
+                    child["conflict"] = "The current state no longer matches the state required for undo."
                     record["status"] = "conflict"
-                    record["conflict"] = str(exc)
+                    record["conflict"] = "The current state no longer matches the state required for undo."
                     store["audit"].append(
                         {
                             "id": uuid.uuid4().hex,
@@ -541,14 +541,14 @@ def apply_undo(
                             "kind": "undo_conflict",
                             "record_id": record_id,
                             "child_id": child["id"],
-                            "reason": str(exc),
+                            "reason": "The current state no longer matches the state required for undo.",
                         }
                     )
                     _save(store)
                     return {
                         "status": "conflict",
                         "record_id": record_id,
-                        "reason": str(exc),
+                        "reason": "The current state no longer matches the state required for undo.",
                         "children": results,
                         "preview": describe_undo(record_id),
                     }
@@ -598,14 +598,14 @@ def apply_undo(
             }
         try:
             exec_result = run_exec(record)
-        except UndoNotImplementedError as exc:
+        except UndoNotImplementedError:
             store["audit"].append(
                 {
                     "id": uuid.uuid4().hex,
                     "timestamp": _utcnow(),
                     "kind": "undo_not_implemented",
                     "record_id": record_id,
-                    "reason": str(exc),
+                    "reason": "The saved operation does not support undo.",
                     "undo_operation": record.get("undo_operation"),
                     "target": record.get("target"),
                 }
@@ -614,26 +614,26 @@ def apply_undo(
             return {
                 "status": "not_implemented",
                 "record_id": record_id,
-                "reason": str(exc),
+                "reason": "The saved operation does not support undo.",
                 "preview": describe_undo(record_id),
             }
-        except UndoConflictError as exc:
+        except UndoConflictError:
             record["status"] = "conflict"
-            record["conflict"] = str(exc)
+            record["conflict"] = "The current state no longer matches the state required for undo."
             store["audit"].append(
                 {
                     "id": uuid.uuid4().hex,
                     "timestamp": _utcnow(),
                     "kind": "undo_conflict",
                     "record_id": record_id,
-                    "reason": str(exc),
+                    "reason": "The current state no longer matches the state required for undo.",
                 }
             )
             _save(store)
             return {
                 "status": "conflict",
                 "record_id": record_id,
-                "reason": str(exc),
+                "reason": "The current state no longer matches the state required for undo.",
                 "preview": describe_undo(record_id),
             }
         record["status"] = "undone"

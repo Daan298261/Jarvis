@@ -100,9 +100,9 @@ def resolve_status() -> dict[str, Any]:
     endpoint_error = ""
     try:
         endpoint = validate_base_url(settings.base_url, allow_remote=settings.allow_remote)
-    except ValueError as exc:
+    except ValueError:
         endpoint = ""
-        endpoint_error = str(exc)
+        endpoint_error = "The configured Supermemory endpoint is invalid or not permitted."
     key_bound = bool(_api_key())
     configured = bool(settings.enabled and endpoint and key_bound)
     binary = Path(app_config.repo_root()) / "runtime" / "supermemory" / "supermemory-server.exe"

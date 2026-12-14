@@ -258,9 +258,9 @@ async def install_and_enable() -> dict[str, Any]:
             s.blackgrid.auto_start = True
             app_config.save_settings(s)
             return {**(await start()), "install_status": _INSTALL_STATUS}
-        except Exception as exc:
+        except Exception:
             _INSTALL_STATUS = "error"
-            _INSTALL_ERROR = str(exc)[:800]
+            _INSTALL_ERROR = "BlackGrid installation failed. Check the local application log."
             logger.exception("BlackGrid install failed")
             return {**(await status()), "ok": False, "detail": _INSTALL_ERROR}
 

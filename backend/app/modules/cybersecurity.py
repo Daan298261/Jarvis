@@ -532,8 +532,8 @@ def open_member_folder(member_id: str) -> dict[str, Any]:
             subprocess.run(["open", str(root)], check=False)
         else:
             subprocess.run(["xdg-open", str(root)], check=False)
-    except OSError as exc:
-        return {"ok": False, "detail": str(exc)[:200]}
+    except OSError:
+        return {"ok": False, "detail": "The folder could not be opened in the system file manager."}
     return {"ok": True, "detail": "Opened folder in the system file manager.", "path": str(root)}
 
 

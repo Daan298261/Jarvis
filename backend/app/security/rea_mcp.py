@@ -117,8 +117,8 @@ async def register_rea_mcp() -> McpRegistrationResult:
     merged = base + [dynamic]
     try:
         status = await MCP.refresh(merged)
-    except Exception as exc:
-        _MCP_LAST_ERROR = str(exc)[:400]
+    except Exception:
+        _MCP_LAST_ERROR = "The local MCP service could not be registered."
         _MCP_STATUS = {REA_MCP_SERVER_NAME: f"error: {_MCP_LAST_ERROR}"}
         log.debug("REA MCP refresh failed", exc_info=True)
         audit_security_event("rea.mcp_register_failed", error=_MCP_LAST_ERROR)

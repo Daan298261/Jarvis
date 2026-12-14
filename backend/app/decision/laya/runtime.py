@@ -204,7 +204,7 @@ def _load_agent() -> None:
         _AGENT = None
         _STATE.warm = False
         _STATE.loading = False
-        _STATE.load_error = str(last_exc or "Laya warm-up failed")[:400]
+        _STATE.load_error = "Laya warm-up failed. Check the local runtime and selected model."
     log.warning("Laya warm-up failed: %s", last_exc)
 
 

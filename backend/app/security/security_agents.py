@@ -181,9 +181,9 @@ def mode_summary(mode: str) -> dict[str, Any]:
     deny_reason = ""
     try:
         assert_mode_entitled(normalized)
-    except SecurityAgentDenied as exc:
+    except SecurityAgentDenied:
         entitled = False
-        deny_reason = str(exc)
+        deny_reason = "This security agent mode is not entitled for the current license."
     bind = persona_bind_for_mode(normalized)
     return {
         "mode": normalized,

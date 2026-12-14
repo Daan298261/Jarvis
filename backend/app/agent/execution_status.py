@@ -307,10 +307,10 @@ def decision_inbox_link_fields(task_id: str) -> dict[str, Any]:
     }
     try:
         item = linked_decision_inbox_item(task_id)
-    except Exception as exc:
+    except Exception:
         fields["decision_inbox_link_error"] = {
             "code": "decision_inbox_load_failed",
-            "message": str(exc)[:500],
+            "message": "The linked decision could not be retrieved.",
         }
         return fields
     if item is not None:

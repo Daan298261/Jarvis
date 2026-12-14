@@ -53,8 +53,8 @@ def readiness() -> dict:
             return {**stored, "status": "needs_repair", "stage": "Android setup needs repair",
                     "error": f"Android tools missing: {', '.join(missing)}; run Reverse Engineering setup to repair"}
         return stored
-    except Exception as exc:
-        return {"status": "needs_repair", "error": str(exc)}
+    except Exception:
+        return {"status": "needs_repair", "error": "Android readiness could not be checked."}
 
 
 def readiness_static() -> dict:

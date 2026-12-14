@@ -236,9 +236,9 @@ class MarketingService:
                 evidence_days=rec.evidence_window_days,
                 projected_daily_spend=after.get("projected_daily_spend"),
             )
-        except PolicyViolation as exc:
+        except PolicyViolation:
             update_recommendation_status(rec_id, ActionStatus.REJECTED)
-            return {"executed": False, "reason": str(exc), "recommendation_id": rec_id}
+            return {"executed": False, "reason": "The recommendation did not meet the action policy.", "recommendation_id": rec_id}
 
         conn = self._connection_for_profile(rec.profile_id)
         if conn is None:
@@ -253,9 +253,9 @@ class MarketingService:
                 change=rec.proposed_change,
                 access_token=str(conn.get("access_token") or ""),
             )
-        except AmazonAdsError as exc:
+        except AmazonAdsError:
             update_recommendation_status(rec_id, ActionStatus.FAILED)
-            return {"executed": False, "reason": str(exc), "recommendation_id": rec_id}
+            return {"executed": False, "reason": "Amazon Ads could not complete the requested change.", "recommendation_id": rec_id}
 
         audit = record_action_audit(
             recommendation_id=rec_id,

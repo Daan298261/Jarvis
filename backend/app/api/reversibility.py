@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import json
 from typing import Any, Literal
 
@@ -121,7 +122,8 @@ async def pending_decide(pending_id: str, body: DecideBody):
             outcome.update(resume)
         except Exception as exc:  # noqa: BLE001
             outcome["resumed"] = False
-            outcome["resume_error"] = str(exc)[:300]
+            logging.getLogger(__name__).warning("Approval follow-up resume failed (%s)", type(exc).__name__)
+            outcome["resume_error"] = "The approval was saved, but the task could not resume."
     elif outcome.get("status") == "rejected" and task_id:
         try:
             from ..agent.loop import AGENT
@@ -131,7 +133,8 @@ async def pending_decide(pending_id: str, body: DecideBody):
             outcome["terminated"] = True
         except Exception as exc:  # noqa: BLE001
             outcome["terminated"] = False
-            outcome["terminate_error"] = str(exc)[:300]
+            logging.getLogger(__name__).warning("Approval follow-up terminate failed (%s)", type(exc).__name__)
+            outcome["terminate_error"] = "The rejection was saved, but the task could not be stopped."
     return outcome
 
 
