@@ -193,24 +193,25 @@ def path_is_under_root(candidate: str, root: str) -> bool:
 
 def resolve_allowed_path(path: str, allowed: list[str]) -> Path:
     raw = reject_unsafe_path_text(path)
+    if raw.replace("/", "\\").startswith(("\\\\.\\", "\\\\?\\")):
+        raise PermissionError("Windows device namespace paths are not allowed")
     if _is_unc_path(raw):
+        normalized = ntpath.normpath(raw.replace("/", "\\"))
         if LOCAL_NETWORK_SCOPE in allowed and _private_lan_unc(raw):
             # Normalize .. lexically within the share; Path.resolve would contact
             # the remote host before authorization and can stall an offline share.
-            normalized = ntpath.normpath(raw.replace("/", "\\"))
             if os.name == "nt":
                 return Path(normalized)
             return Path("//" + normalized.lstrip("\\").replace("\\", "/"))
         explicit = any(
             _is_unc_path(root)
-            and PureWindowsPath(raw.replace("/", "\\")).is_relative_to(
-                PureWindowsPath(root.replace("/", "\\"))
+            and PureWindowsPath(normalized).is_relative_to(
+                PureWindowsPath(ntpath.normpath(root.replace("/", "\\")))
             )
             for root in allowed
         )
         if not explicit:
             raise PermissionError(f"Path {raw} is outside allowed directories")
-        normalized = ntpath.normpath(raw.replace("/", "\\"))
         if os.name == "nt":
             return Path(normalized)
         return Path("//" + normalized.lstrip("\\").replace("\\", "/"))

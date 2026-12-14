@@ -108,25 +108,16 @@ def _private_network(value: str, *, host: bool) -> str:
 
 
 def _local_path(value: str) -> str:
-    candidate = Path(value).expanduser()
-    if not candidate.is_absolute():
-        raise ValueError("local evidence paths must be absolute")
-    resolved = candidate.resolve(strict=False)
-    settings = load_settings()
-    roots = live_allowed_directories(settings.allowed_directories)
-    from ..config import LOCAL_NETWORK_SCOPE
-    from ..tools.safety import _is_unc_path, _private_lan_unc
+    from ..tools.safety import reject_unsafe_path_text, resolve_allowed_path
 
-    if LOCAL_NETWORK_SCOPE in roots and _is_unc_path(value) and _private_lan_unc(value):
-        from ..tools.safety import resolve_allowed_path
-
-        return str(resolve_allowed_path(value, roots))
-    allowed = [Path(root).expanduser().resolve(strict=False) for root in roots if root != LOCAL_NETWORK_SCOPE]
-    if not any(resolved == root or resolved.is_relative_to(root) for root in allowed):
-        raise ValueError("local path is outside Jarvis allowed directories")
-    if not re.fullmatch(r"[A-Za-z0-9_./:\\-]+", str(resolved)):
-        raise ValueError("local path contains characters not safely supported by the pinned upstream interface")
-    return str(resolved)
+    try:
+        raw = reject_unsafe_path_text(value)
+        if not Path(raw).expanduser().is_absolute():
+            raise PermissionError("local evidence paths must be absolute")
+        roots = live_allowed_directories(load_settings().allowed_directories)
+        return str(resolve_allowed_path(raw, roots))
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def normalize_scope(kind: str, value: str) -> str:

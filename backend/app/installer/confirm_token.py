@@ -8,7 +8,6 @@ import hashlib
 import hmac
 import json
 import time
-from pathlib import Path
 
 from ..config import load_settings
 
@@ -27,10 +26,9 @@ def normalize_root_paths(paths: list[str]) -> list[str]:
         text = str(raw or "").strip()
         if not text:
             continue
-        try:
-            normalized.append(str(Path(text).resolve()))
-        except OSError:
-            normalized.append(text)
+        # The client echoes the exact server-generated owned-root strings.
+        # Do not resolve caller text or contact a remote filesystem during confirmation.
+        normalized.append(text)
     return sorted(set(normalized), key=lambda p: p.lower())
 
 

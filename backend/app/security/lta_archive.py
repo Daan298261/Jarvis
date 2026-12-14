@@ -176,10 +176,7 @@ def resolve_manifest_path(manifest_path: str) -> Path:
     raw = (manifest_path or "").strip()
     if not raw:
         raise ManifestNotFound("manifest_path is required")
-    try:
-        resolved = assert_path_allowed(raw)
-    except PathDenied:
-        raise
+    resolved = assert_path_allowed(raw)
     if resolved.is_dir():
         candidate = assert_path_allowed(resolved / "manifest.xml")
         if not candidate.is_file():
@@ -257,9 +254,9 @@ def discover_archive_path(manifest_path: Path, archive_path: str | None) -> Path
     ]
     candidates.extend(sorted(parent.glob("*.7z")))
     for candidate in candidates:
+        candidate = assert_path_allowed(candidate)
         if candidate.is_file():
-            # Re-check allowlist (sibling of allowed manifest should pass)
-            return assert_path_allowed(candidate)
+            return candidate
     raise ArchiveFailed(
         "no .7z archive found beside manifest; pass archive_path",
         detail="archive_missing",

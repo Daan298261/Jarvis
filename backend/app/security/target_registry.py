@@ -99,18 +99,17 @@ def _write_rows(rows: list[dict[str, Any]]) -> None:
 
 
 def _normalize_local_path(value: str) -> str:
-    candidate = Path(value).expanduser()
-    if not candidate.is_absolute():
-        raise TargetRegistryError("local_path targets must be absolute")
-    resolved = candidate.resolve(strict=False)
-    settings = load_settings()
-    roots = live_allowed_directories(settings.allowed_directories)
+    from ..tools.safety import reject_unsafe_path_text, resolve_allowed_path
     from ..config import LOCAL_NETWORK_SCOPE
-
-    allowed = [Path(root).expanduser().resolve(strict=False) for root in roots if root != LOCAL_NETWORK_SCOPE]
-    if not any(resolved == root or resolved.is_relative_to(root) for root in allowed):
-        raise TargetRegistryError("local_path is outside Jarvis allowed directories")
-    return str(resolved)
+    try:
+        raw = reject_unsafe_path_text(value)
+        if not Path(raw).expanduser().is_absolute():
+            raise PermissionError("local evidence paths must be absolute")
+        roots = live_allowed_directories(load_settings().allowed_directories)
+        roots = [root for root in roots if root != LOCAL_NETWORK_SCOPE]
+        return str(resolve_allowed_path(raw, roots))
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise TargetRegistryError(str(exc)) from exc
 
 
 def normalize_target(kind: str, value: str) -> str:
