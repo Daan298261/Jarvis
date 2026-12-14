@@ -1,8 +1,8 @@
 <div align="center">
 
-# JARVIS
+# ANZU Superassistant
 
-### Your AI. Your hardware. Your rules.
+### A personal AI that turns intent into finished work.
 
 **A self-hosted AI assistant and agent platform built for local-first work, extensible tools, and a future multi-device swarm.**
 
