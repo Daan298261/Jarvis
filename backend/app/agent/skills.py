@@ -33,6 +33,10 @@ _GENERIC_TOKENS = frozenset(
         "cmd", "cmd.exe", "powershell", "pwsh", "bash", "start", "start-process", "run", "open", "launch",
         "wait", "tasklist", "findstr", "grep", "select-string", "get-process", "echo", "exe", "the", "and",
         "for", "with", "true", "false", "none", "null", "program", "files", "x86", "users", "windows",
+        # Skill metadata / prompt boilerplate — must not count as goal overlap.
+        "goal", "example", "repeatable", "solved", "times", "gui", "mixed", "tool", "tools", "action",
+        "desktop", "file", "write", "call", "use", "using", "first", "then", "after", "before",
+        "connected", "report", "focused", "terminal", "mcp",
     }
 )
 # Arguments that bind a step to one process instance; such steps cannot be replayed.
@@ -595,9 +599,16 @@ async def relevant_skills(task_class: str, goal: str, limit: int = MAX_PROMPT_SK
         scored: list[tuple[Skill, float]] = []
         specific_goal = {word for word in goal_keywords if word not in _GENERIC_TOKENS}
         for row in rows:
-            # A shared task class alone is not relevance; the skill must share a specific word.
-            overlap = len(keywords(f"{row.name} {row.description}") & specific_goal)
-            if overlap < 1:
+            # A shared task class alone is not relevance; the skill must share specific words.
+            # Ignore the same boilerplate tokens on the skill side so "Example goal:" / "windows gui"
+            # cannot pair with an unrelated Calculator or UFO request.
+            skill_words = {
+                word
+                for word in keywords(f"{row.name} {row.description}")
+                if word not in _GENERIC_TOKENS
+            }
+            overlap = len(skill_words & specific_goal)
+            if overlap < 2:
                 continue
             score = float(overlap) + (1.0 if row.task_class and row.task_class == task_class else 0.0)
             if score >= 2.0:

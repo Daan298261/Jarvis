@@ -320,6 +320,39 @@ def test_credential_and_external_gates(monkeypatch):
     assert observe.effect.side_effecting is False
 
 
+def test_desktop_observe_auto_allows_mutate_gates(monkeypatch):
+    monkeypatch.setattr("app.policy.reversibility_gate.authorize", _allow_auth)
+    observe = evaluate_side_effect(
+        "desktop",
+        action="apps",
+        arguments={"action": "apps"},
+        risk=RiskLevel.HIGH,
+        park_if_needed=True,
+    )
+    assert observe.allowed is True
+    assert observe.requires_approval is False
+    assert observe.effect.side_effecting is False
+
+    mutate = evaluate_side_effect(
+        "desktop",
+        action="click",
+        arguments={"action": "click", "title": "Calculator", "name": "1"},
+        risk=RiskLevel.HIGH,
+        park_if_needed=True,
+    )
+    assert mutate.requires_approval is True
+    assert mutate.pending_approval_id
+
+    ufo = evaluate_side_effect(
+        "ufo",
+        action="run",
+        arguments={"action": "run", "goal": "Open Calculator"},
+        risk=RiskLevel.HIGH,
+        park_if_needed=True,
+    )
+    assert ufo.requires_approval is True
+
+
 def test_timeout_and_reject(monkeypatch):
     monkeypatch.setattr("app.policy.reversibility_gate.authorize", _allow_auth)
     decision = evaluate_side_effect(

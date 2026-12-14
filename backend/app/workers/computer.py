@@ -20,7 +20,7 @@ from typing import Any
 from ..tools.base import ToolResult
 from ..tools.owner_paths import direct_child_env
 
-UFO_TIMEOUT_SECONDS = 180
+UFO_TIMEOUT_SECONDS = 420
 CUA_TIMEOUT_SECONDS = 180
 
 
@@ -417,7 +417,13 @@ class UFOBackend(ComputerUseBackend):
 
             inf = load_settings().inference
             base = f"http://{inf.host}:{int(inf.port)}/v1"
-            model = str(getattr(inf, "model", "") or getattr(inf, "profile", "") or "").strip()
+            # Prefer a real model id. Inference profile names (balanced/…) are not
+            # OpenAI model ids and cause UFO HostAgent 404s against Ollama/llama.cpp.
+            model = str(
+                getattr(inf, "remote_model", "")
+                or getattr(inf, "model", "")
+                or ""
+            ).strip()
         except Exception:
             base = "http://127.0.0.1:8088/v1"
             model = ""

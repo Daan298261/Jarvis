@@ -179,6 +179,17 @@ _BROWSER_MUTATE = frozenset(
     }
 )
 _WEB_FETCH_OBSERVE = frozenset({"", "get", "fetch", "head", "read", "retrieve"})
+_DESKTOP_OBSERVE = frozenset(
+    {
+        "screenshot",
+        "apps",
+        "windows",
+        "inspect",
+        "action_frame",
+        "wait",
+    }
+)
+_DESKTOP_MUTATE = frozenset({"focus", "click", "type", "keys"})
 _OFFICE_OBSERVE = frozenset({"read", "info", "list", "status", "stat"})
 _OFFICE_MUTATE = frozenset({"create", "append", "save", "save_as", "write", "edit", "delete"})
 _MOBILE_OBSERVE = frozenset({"", "devices", "list", "status", "read"})
@@ -600,6 +611,35 @@ def resolve_action_effect(
         )
 
     # External tools: classify by action semantics before the UNKNOWN default.
+    if name in {"desktop", "ufo", "cua", "reflex_computer_use"}:
+        if name == "desktop" and act in _DESKTOP_OBSERVE:
+            return _observation_meta(
+                name,
+                act,
+                target,
+                "desktop observation (list/screenshot/inspect); no undo required",
+            )
+        if name == "desktop" and act in _DESKTOP_MUTATE:
+            return ActionEffectMeta(
+                tool_name=name,
+                action=act,
+                reversibility=ReversibilityClass.UNKNOWN,
+                external_side_effect=False,
+                high_consequence=True,
+                target=target,
+                recovery_summary="desktop UI mutation requires ApprovalGrant",
+            )
+        # UFO / Cua / reflex computer-use runs are consequential UI workers.
+        return ActionEffectMeta(
+            tool_name=name,
+            action=act or "run",
+            reversibility=ReversibilityClass.UNKNOWN,
+            external_side_effect=False,
+            high_consequence=True,
+            target=target,
+            recovery_summary=f"{name} computer-use run requires ApprovalGrant",
+        )
+
     if name in {"browser", "browser_use"}:
         if act in _BROWSER_MUTATE:
             return ActionEffectMeta(
