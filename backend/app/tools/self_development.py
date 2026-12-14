@@ -12,7 +12,7 @@ from .base import RiskLevel, Tool, ToolResult
 # Bound quoted spans; any over-limit input is rejected before intent detection.
 _QUOTED = re.compile(
     r"""(?ms)`{3}.{0,8192}?`{3}|`[^`]{0,8192}`|"[^"]{0,8192}"|"""
-    r"""`[^'\n]{0,8192}'|(?<!\w)'[^'\n]{0,8192}'(?!\w)|^[ \t]{0,8192}>[^\n]*$"""
+    r"""`[^'\n]{0,8192}'|\u201c[^\u201d\n]{0,8192}\u201d|(?<!\w)'[^\n]{0,8192}?'(?!\w)|^[ \t]{0,8192}>[^\n]*$"""
 )
 _ACTIVATE = (
     re.compile(r"\b(?:i'?m|i am|im)\s+(?:afk|away)\b.*\bdevelop\s+(?:yourself|anzu)\b", re.I | re.S),
