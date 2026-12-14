@@ -518,14 +518,14 @@ def apply_undo(
                             "kind": "undo_not_implemented",
                             "record_id": record_id,
                             "child_id": child["id"],
-                            "reason": "The saved operation does not support undo.",
+                            "reason": "Undo refused: no supported, restorable operation is available.",
                         }
                     )
                     _save(store)
                     return {
                         "status": "not_implemented",
                         "record_id": record_id,
-                        "reason": "The saved operation does not support undo.",
+                        "reason": "Undo refused: no supported, restorable operation is available.",
                         "children": results,
                         "preview": describe_undo(record_id),
                     }
@@ -605,7 +605,7 @@ def apply_undo(
                     "timestamp": _utcnow(),
                     "kind": "undo_not_implemented",
                     "record_id": record_id,
-                    "reason": "The saved operation does not support undo.",
+                    "reason": "Undo refused: no supported, restorable operation is available.",
                     "undo_operation": record.get("undo_operation"),
                     "target": record.get("target"),
                 }
@@ -614,7 +614,7 @@ def apply_undo(
             return {
                 "status": "not_implemented",
                 "record_id": record_id,
-                "reason": "The saved operation does not support undo.",
+                "reason": "Undo refused: no supported, restorable operation is available.",
                 "preview": describe_undo(record_id),
             }
         except UndoConflictError:
