@@ -223,7 +223,7 @@ def send_beacon_datagram(blob: bytes, dest: str, port: int, source: str = "") ->
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         bind = (source or "").strip()
-        if is_rfc1918_ipv4(bind):
+        if bind and bind != "0.0.0.0" and is_rfc1918_ipv4(bind):
             sock.bind((bind, 0))
         sock.sendto(blob, (dest, int(port)))
     finally:

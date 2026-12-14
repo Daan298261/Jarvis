@@ -89,7 +89,7 @@ def connect_lan(host: str, port: int, *, timeout: float = 30.0) -> socket.socket
         bind = lan_source_ipv4_for_peer(ip)
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.settimeout(timeout)
-    if bind:
+    if bind and bind != "0.0.0.0":
         try:
             sock.bind((bind, 0))
         except OSError:

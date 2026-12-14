@@ -79,8 +79,9 @@ def udp_exchange(
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.settimeout(delay)
         try:
-            if lan_ip and is_rfc1918_ipv4(lan_ip):
-                sock.bind((lan_ip.strip(), 0))
+            source = lan_ip.strip()
+            if source and source != "0.0.0.0" and is_rfc1918_ipv4(source):
+                sock.bind((source, 0))
             sock.sendto(packet, (gw, NATPMP_PORT))
             data, addr = sock.recvfrom(512)
             peer = ipaddress.ip_address(addr[0])

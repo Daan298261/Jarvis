@@ -90,6 +90,7 @@ class Connectivity(PortForwardMixin):
         self.lock = asyncio.Lock()
         self.server = None
         self.server_task = None
+        self._gateway_hosts: tuple[str, ...] = ()
         self.router = None
         self.marker = ""
         self.public_ip = None
@@ -175,6 +176,8 @@ class Connectivity(PortForwardMixin):
             from .gateway import invalidate_remote_cache
 
             invalidate_remote_cache()
+            if self.identity and self.server_task and not self.server_task.done():
+                await self.start_gateway(self.identity)
             await self.apply_remote(config)
         return self.snapshot()
 
@@ -278,16 +281,50 @@ class Connectivity(PortForwardMixin):
 
     async def start_gateway(self, identity, beacons: bool = True):
         from ..config import load_settings
-        if self.server and self.server_task and not self.server_task.done() and self.server.started:
+        from .remote_access import TAILSCALE_CGNAT, tailscale_status
+        from .wan_forward import is_rfc1918_ipv4
+
+        config = self.config()
+        sources = await asyncio.to_thread(lan_hosts) if config.get("enabled") else []
+        hosts = ["127.0.0.1"]
+        for candidate in sources:
+            if is_rfc1918_ipv4(candidate):
+                hosts.append(str(ipaddress.IPv4Address(candidate)))
+        if config.get("enabled") and config.get("remote") and config.get("tailscale", True):
+            status = await asyncio.to_thread(tailscale_status)
+            if status.get("running"):
+                for candidate in status.get("ips", []):
+                    try:
+                        address = ipaddress.IPv4Address(candidate)
+                    except (ValueError, TypeError):
+                        continue
+                    if address in TAILSCALE_CGNAT:
+                        hosts.append(str(address))
+        selected = tuple(dict.fromkeys(hosts))
+        if (self.server and self.server_task and not self.server_task.done()
+                and self.server.started and self._gateway_hosts == selected):
             return
         await self.stop_gateway(beacons=beacons)
-        # Bind ourselves so port conflicts raise OSError instead of Uvicorn's SystemExit.
-        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        # Pre-bind explicit approved interfaces, never an all-interface listener.
+        listeners = []
         addr_in_use = getattr(errno, "WSAEADDRINUSE", 10048)
+        addr_not_available = {errno.EADDRNOTAVAIL, getattr(errno, "WSAEADDRNOTAVAIL", 10049)}
+        bound = []
         try:
-            listener.bind(("0.0.0.0", PORT))
-            listener.listen(128)
-            listener.setblocking(False)
+            for host in selected:
+                listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                listeners.append(listener)
+                try:
+                    listener.bind((host, PORT))
+                except OSError as exc:
+                    if host == "127.0.0.1" or not ({exc.errno, getattr(exc, "winerror", None)} & addr_not_available):
+                        raise
+                    # An address may disappear between discovery and the bind.
+                    listeners.pop().close()
+                    continue
+                bound.append(host)
+                listener.listen(128)
+                listener.setblocking(False)
             try:
                 from .wan_forward import ensure_companion_firewall
 
@@ -306,7 +343,8 @@ class Connectivity(PortForwardMixin):
                 ssl_keyfile=identity["key"], ssl_certfile=identity["certificate"],
                 proxy_headers=False, access_log=False, limit_concurrency=32, log_level="warning")
             self.server = EmbeddedServer(config)
-            self.server_task = asyncio.create_task(self.server.serve(sockets=[listener]))
+            self.server_task = asyncio.create_task(self.server.serve(sockets=listeners))
+            self._gateway_hosts = tuple(bound)
             for _ in range(100):
                 if self.server_task.done():
                     await self.server_task
@@ -316,8 +354,9 @@ class Connectivity(PortForwardMixin):
                 await asyncio.sleep(.05)
             raise TimeoutError("Mobile listener did not start")
         except OSError as exc:
-            listener.close()
-            if exc.errno in (errno.EADDRINUSE, addr_in_use):
+            for listener in listeners:
+                listener.close()
+            if exc.errno in (errno.EADDRINUSE, addr_in_use) and len(listeners) == 1:
                 try:
                     await self.probe(f"https://127.0.0.1:{PORT}", identity)
                     await self._attach_external_gateway()
@@ -326,7 +365,8 @@ class Connectivity(PortForwardMixin):
                     pass
             raise
         except BaseException:
-            listener.close()
+            for listener in listeners:
+                listener.close()
             raise
 
     async def probe_health(self, endpoint, identity):

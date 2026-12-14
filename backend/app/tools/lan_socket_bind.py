@@ -67,7 +67,7 @@ def _source_bind(sock: socket.socket, address: Any) -> None:
     from ..mobile.wan_forward import lan_source_ipv4_for_peer
 
     bind = lan_source_ipv4_for_peer(ip)
-    if not bind:
+    if not bind or bind == "0.0.0.0":
         return
     try:
         current = sock.getsockname()[0]
