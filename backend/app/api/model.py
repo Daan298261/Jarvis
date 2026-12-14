@@ -17,7 +17,6 @@ from ..agent.agent_benchmark import (
     empty_metrics,
 )
 from ..config import load_settings, save_settings
-from ..inference.bgm_consumer import router as bgm_consumer_router
 from ..inference.live_agent_suite import agent_suite_root, live_suite_status, start_live_suite
 from ..inference.benchmarks import list_benchmarks, record_benchmark_sample, task_outcome_stats
 from ..inference.backends import probe_remote_server
@@ -33,7 +32,6 @@ from ..runtime_install import component_status_payload, start_component_install
 from ..persona.owner_chat import rebind_owner_conversations_after_hotswap
 
 router = APIRouter(prefix="/api/model", tags=["model"])
-router.include_router(bgm_consumer_router)
 
 
 @router.get("/node-inventory")
