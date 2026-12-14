@@ -9,7 +9,11 @@ from typing import Any
 
 from .base import RiskLevel, Tool, ToolResult
 
-_QUOTED = re.compile(r"```.*?```|`[^`]*`|\"[^\"]*\"|“[^”]*”|‘[^’]*’|(?<!\w)'[^\n]*?'(?!\w)|^[ \t]*>[^\n]*$", re.S | re.M)
+# Bound quoted spans; any over-limit input is rejected before intent detection.
+_QUOTED = re.compile(
+    r"""(?ms)`{3}.{0,8192}?`{3}|`[^`]{0,8192}`|"[^"]{0,8192}"|"""
+    r"""`[^'\n]{0,8192}'|(?<!\w)'[^'\n]{0,8192}'(?!\w)|^[ \t]{0,8192}>[^\n]*$"""
+)
 _ACTIVATE = (
     re.compile(r"\b(?:i'?m|i am|im)\s+(?:afk|away)\b.*\bdevelop\s+(?:yourself|anzu)\b", re.I | re.S),
     re.compile(r"\b(?:turn on|enable|start|activate|switch on)\s+(?:the\s+)?away\s+mode\b", re.I),
@@ -28,6 +32,8 @@ def own_words(text: str) -> str:
     """The owner's own words: quotes, `>` quotes and code removed; smart apostrophes made plain."""
     # Quotes are stripped first so a ‘quoted’ span still counts as quoted, then phone
     # keyboards' ’ becomes ' so "I’m back" reads as "I'm back".
+    if len(text or "") > 8192:
+        return ""
     return _QUOTED.sub(" ", text or "").translate(_APOSTROPHES)
 
 

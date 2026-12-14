@@ -99,7 +99,7 @@ _FIELD_HINTS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
     (re.compile(r"(?i)\b(verbosity|personality|language)\b"), ("dialogue_verbosity", "personality_preset", "output_language")),
     (re.compile(r"(?i)\b(?:your )?shell\b"), ("shell",)),
     (re.compile(r"(?i)\b(?:your |knowledge )?vault bound\b"), ("vault_bound",)),
-    (re.compile(r"(?i)(?:\bwho are you\b|\bwhat are you(?:\s*[?.!]?\s*$| (?:called|named)\b)|\byour name\b|\banzu\b)"), ("product_name", "active_persona_id")),
+    (re.compile(r"(?i)(?:\bwho are you\b|\bwhat are you(?:(?:[^\S\r\n]*[?.!])?$| (?:called|named)\b)|\byour name\b|\banzu\b)"), ("product_name", "active_persona_id")),
 )
 
 

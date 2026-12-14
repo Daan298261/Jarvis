@@ -30,10 +30,10 @@ GONE_STATUSES = {"unavailable", "needs_refresh"}
 OPEN_PLAN_STATUS = "OPEN"
 _LEGACY_OPEN_PLAN_STATUS = "TO" "DO"
 
-PRIORITY_RE = re.compile(r"(?im)^\W*priority\W*:\W*P\s*([0-5])")
-DEPENDS_RE = re.compile(r"(?im)^\W*depends\s+on\W*:(.*)$")
+PRIORITY_RE = re.compile(r"(?i)^priority[^\w:\r\n]*:[^\w\r\n]*P\s*([0-5])")
+DEPENDS_RE = re.compile(r"(?i)^depends\s+on[^\w:\r\n]*:(.*)$")
 RFC_REF_RE = re.compile(r"RFC[- ]?(\d{4})", re.I)
-ACCEPTANCE_RE = re.compile(r"(?im)^(?:#+\s*acceptance\b|\*\*acceptance\b|\W*-?\s*acceptance\s*:)")
+ACCEPTANCE_RE = re.compile(r"(?i)^(?:#+[^\S\r\n]*acceptance\b|\*\*acceptance\b|acceptance[^\S\r\n]*:)")
 
 
 def normalize_plan_status(raw: str | None) -> str:
@@ -54,10 +54,12 @@ def rfc_number(text: str) -> str:
 
 def ticket_metadata(title: str, content: str, *, path: str = "") -> dict[str, Any]:
     """Priority (P0 highest), dependencies and acceptance criteria from the ticket text."""
-    priority = PRIORITY_RE.search(content)
+    headers = [re.sub(r"^\W+", "", line) for line in content.splitlines()]
+    priority = next((match for line in headers if (match := PRIORITY_RE.match(line))), None)
     depends: list[str] = []
-    for line in DEPENDS_RE.findall(content):
-        depends.extend(f"RFC-{number}" for number in RFC_REF_RE.findall(line))
+    for line in headers:
+        if match := DEPENDS_RE.match(line):
+            depends.extend(f"RFC-{number}" for number in RFC_REF_RE.findall(match.group(1)))
     number = ""
     if path:
         match = re.match(r"docs/rfcs/(\d{4})-", path)
@@ -67,7 +69,7 @@ def ticket_metadata(title: str, content: str, *, path: str = "") -> dict[str, An
         "priority": int(priority.group(1)) if priority else 3,
         "depends": sorted(set(depends) - ({f"RFC-{number}"} if number else set())),
         "rfc": number,
-        "acceptance": bool(ACCEPTANCE_RE.search(content)),
+        "acceptance": any(ACCEPTANCE_RE.match(line.lstrip()) or ACCEPTANCE_RE.match(header) for line, header in zip(content.splitlines(), headers)),
     }
 
 

@@ -74,10 +74,10 @@ OWNER_TURN_QUESTIONS: list[Question] = [
 
 # Closed literal patterns. Longer forms first so "say only the word X" wins.
 _LITERAL_WORD = re.compile(
-    r"(?i)^\s*(?:say only the word|say only|reply with only|just say)\s+([A-Za-z0-9-]{1,80})\s*[.!?]*\s*$"
+    r"(?i)^\s*(?:say only the word|say only|reply with only|just say)\s+([A-Za-z0-9-]{1,80})\s*[.!?]*$"
 )
 _LITERAL_QUOTED = re.compile(
-    r'(?i)^\s*(?:respond|reply) with exactly\s+"([^"]{1,80})"\s*[.!?]*\s*$'
+    r'(?i)^\s*(?:respond|reply) with exactly\s+"([^"]{1,80})"\s*[.!?]*$'
 )
 _LITERAL_PHRASE = re.compile(r"(?i)^\s*just say\s+([A-Za-z0-9 -]{1,80})\s*$")
 _VAGUE_PROMPT = re.compile(
@@ -106,7 +106,7 @@ _LIVE_FACT_HINT = re.compile(
 _SELF_STATUS = re.compile(
     r"(?i)(?:"
     r"\bwho are you\b|"
-    r"\bwhat are you(?:\s*[?.!]?\s*$| (?:called|named|running|using|loaded)\b)|"
+    r"\bwhat are you(?:(?:[^\S\r\n]*[?.!])?$| (?:called|named|running|using|loaded)\b)|"
     r"\b(?:what|which) profile(?: is loaded)?\b|"
     r"\bloaded profile\b|"
     r"\b(?:what|which) model(?: is loaded| are you(?: running| using)?| is running| alias)\b|"
@@ -159,7 +159,7 @@ class OwnerTurnDecision:
 
 def extract_literal_candidate(user_message: str) -> str:
     """Closed patterns on the raw utterance — run before compact_state."""
-    text = user_message or ""
+    text = (user_message or "").strip()
     quoted = _LITERAL_QUOTED.search(text)
     if quoted:
         return quoted.group(1)
@@ -192,8 +192,8 @@ def is_quick_knowledge_question(text: str, *, route_kind: str) -> bool:
                  r"legal|law|tax|invest\w*|financial|emergency|poison|safe|detailed|"
                  r"step.by.step|comprehensive)\b", text, re.I):
         return False
-    return bool(re.match(r"\s*(what (?:is|are)|what's|why (?:is|are|does)|how (?:does|do|is)|"
-                         r"wat (?:is|zijn)|hoe werkt|waarom)\b", text, re.I))
+    return bool(re.match(r"(what (?:is|are)|what's|why (?:is|are|does)|how (?:does|do|is)|"
+                         r"wat (?:is|zijn)|hoe werkt|waarom)\b", text.lstrip(), re.I))
 
 
 def infer_rules_reply_shape(
