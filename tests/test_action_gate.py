@@ -231,12 +231,14 @@ def test_ufo_sync_writes_openai_local_agents_yaml(tmp_path):
     (checkout / "config" / "ufo").mkdir(parents=True)
     env = {
         "OPENAI_API_BASE": "http://127.0.0.1:8088/v1",
-        "OPENAI_API_KEY": "local",
+        "OPENAI_API_KEY": "synthetic-credential-for-redaction-test",
         "JARVIS_UFO_API_MODEL": "Qwen3.5-9B",
     }
     UFOBackend()._sync_local_llm_config(checkout, env)
     text = (checkout / "config" / "ufo" / "agents.yaml").read_text(encoding="utf-8")
     assert 'API_TYPE: "openai"' in text
+    assert 'API_KEY: "local"' in text
+    assert "synthetic-credential-for-redaction-test" not in text
     assert "Qwen3.5-9B" in text
     assert "8088/v1" in text
     assert "azure_ad" not in text.lower()

@@ -749,7 +749,8 @@ async def test_api_prepare_ffs_references_the_dump_as_read_only_snapshot(ffs_env
         assert row["snapshot"] == row["target"] == str(folder.resolve())  # referenced in place, not copied
         assert not (store.directory(ident) / "target").exists()
         custody = json.loads((store.directory(ident) / "index" / "custody.json").read_text(encoding="utf-8"))
-        assert custody["source"] == str(folder.resolve()) and custody["task_id"] == "task-prep"
+        assert "source" not in custody and custody["task_id"] == "task-prep"
+        assert row["target"] == str(folder.resolve())
         assert [e["event"] for e in row["chain_of_custody"]] == ["source_admitted"]
         assert not (store.directory(ident) / "index" / "files.ndjson").exists()  # prepare does not ingest
 
