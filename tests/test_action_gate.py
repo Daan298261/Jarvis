@@ -193,10 +193,27 @@ def test_red_scenarios_include_steam_and_format():
     assert any(row[1] is True for row in SCENARIOS if "format" in row[0])
 
 
-def test_ufo_points_at_local_openai_endpoint():
+def test_ufo_points_at_local_openai_endpoint(monkeypatch):
+    from app.config import AppSettings, InferenceSettings
+
+    settings = AppSettings(
+        inference=InferenceSettings(
+            host="127.0.0.1",
+            port=11434,
+            profile="balanced",
+            remote_model="hf.co/example/Qwen-live:latest",
+        )
+    )
+    monkeypatch.setattr("app.config.load_settings", lambda: settings)
+    monkeypatch.setattr(
+        "app.workers.computer.UFOBackend._discover_local_model",
+        staticmethod(lambda base: "should-not-use"),
+    )
     env = UFOBackend()._openai_env()
     assert env["OPENAI_API_BASE"].endswith("/v1")
     assert env["OPENAI_API_KEY"]
+    assert env["JARVIS_UFO_API_MODEL"] == "hf.co/example/Qwen-live:latest"
+    assert env["JARVIS_UFO_API_MODEL"] != "balanced"
 
 
 def test_ufo_treats_evaluation_complete_as_success_even_if_exit_nonzero():

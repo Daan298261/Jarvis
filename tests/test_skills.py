@@ -122,6 +122,25 @@ async def test_disabled_skill_is_not_offered(jarvis_env):
     assert await relevant_skills("office", "export research comparison to excel") == []
 
 
+async def test_windows_gui_boilerplate_does_not_match_unrelated_goal(jarvis_env):
+    for index in range(3):
+        await _completed_task(
+            index,
+            "Notepad (Windows notepad.exe) open and focused on the desktop",
+            "windows gui",
+            ["terminal"],
+        )
+    await promote_from_trajectories()
+    # Calculator / UFO goals share only boilerplate words like windows/gui/goal/tool.
+    assert (
+        await relevant_skills(
+            "windows gui",
+            "Open Windows Calculator with the ufo tool and write 12 into a marker file",
+        )
+        == []
+    )
+
+
 async def test_parameterized_skill_binds_path_and_runs(jarvis_env):
     tmp = jarvis_env["tmp"]
     paths = [tmp / f"notes-{index}.txt" for index in range(3)]
