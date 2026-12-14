@@ -19,6 +19,7 @@ from .api import investigations
 from .agent.queue_watcher import QUEUE_WATCHER, enqueue_prompt_file
 from .api import advisor, agent_policy, agent_portability, agent_rooms, amazon_ads, approvals, auth, automation_breaker, autonomy, blackgrid, capability_lab, coding, companion, computer_use, context_repo, custom_presence, cyber_ato, decision, delegation, diagnostics, guest_portals, help as help_api, hexstrike, ingest, installer, integrations, license, lmstudio, lta, mcp, media, memory, mobile, model, modules, named_personas, owner_chat, packs, perception, perception_commentary, perception_identity, permissions, projects, queue, recovery, reversibility, runtime_profiles, security_agents, self_dev, session_personality, settings, setup, skill_forge, supermemory, swarm, system, tasks, tools, trajectories, vault, voice, voice_profiles, worker_environments, workflows, rea
 from .api import model_unload_all
+from .inference.bgm_consumer import router as bgm_consumer_router
 from .auth import authenticate_request, authenticate_websocket
 from .guests.service import authenticate_guest_request, extract_guest_token_from_request
 from . import startup_health
@@ -73,6 +74,7 @@ app.include_router(advisor.router)
 app.include_router(queue.router)
 app.include_router(system.router)
 app.include_router(model.router)
+app.include_router(bgm_consumer_router, prefix="/api/model")
 app.include_router(model_unload_all.router)
 app.include_router(tools.router)
 app.include_router(settings.router)

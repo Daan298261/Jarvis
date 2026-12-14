@@ -355,6 +355,10 @@ class LlamaCppBackend(InferenceBackend):
     def pid(self) -> int | None:
         return self._process.pid if self._process else None
 
+    def owns_running_pid(self, pid: int) -> bool:
+        process = self._process
+        return process is not None and process.pid == pid and process.returncode is None
+
     def server_path(self) -> Path:
         exe = "llama-server.exe" if os.name == "nt" else "llama-server"
         candidate = runtime_dir() / exe
