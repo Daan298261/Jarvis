@@ -111,7 +111,7 @@ _TRACE_START_RE = re.compile(
     r"|^\s*1\.\s*\*\*\s*(?:analy[sz]e|understand|identify)"
 )
 _FINAL_MARKER_RE = re.compile(
-    r"(?im)^\s*(?:\*\*|#+\s*)?(?:final (?:answer|response|reply|output)|draft (?:response|reply)|response to (?:the )?user|answer)\s*[:：]\s*(?:\*\*)?"
+    r"(?im)^[^\S\r\n]*(?:\*\*|#+[^\S\r\n]*)?(?:final (?:answer|response|reply|output)|draft (?:response|reply)|response to (?:the )?user|answer)[^\S\r\n]*:[^\S\r\n]*(?:\*\*)?"
 )
 _TRACE_BODY_RE = re.compile(
     r"(?i)\b(?:the user (?:wants|is asking|asked|said)|analy[sz]e the request|role:|constraints?:|let me (?:think|check|draft)|i should (?:respond|answer|say)|self-correction|draft\s*\d*:)"
