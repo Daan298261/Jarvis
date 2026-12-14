@@ -189,11 +189,29 @@ def lmstudio_ttl_seconds(settings: AppSettings | None = None, model: str = "") -
     return None if keep_warm_enabled(app) else idle_unload_seconds(app)
 
 
+def loopback_model_url(host: str, port: int, path: str) -> httpx.URL:
+    """Build a local management endpoint without interpreting host or path as a URL."""
+    address = host.strip().lower()
+    if address == "::1":
+        origin = httpx.URL("http://[::1]")
+    elif address in {"127.0.0.1", "localhost"}:
+        origin = httpx.URL("http://127.0.0.1")
+    else:
+        raise ValueError("Model management requires a loopback host")
+    if not 1 <= int(port) <= 65535:
+        raise ValueError("Invalid model service port")
+    return origin.copy_with(port=int(port), path=path)
+
+
 def backend_family(base_url: str, settings: AppSettings | None = None) -> str | None:
     """``ollama`` / ``lmstudio`` when ``base_url`` is the loopback server of that kind."""
-    parsed = urlparse(base_url)
-    host, port = (parsed.hostname or "").lower(), parsed.port
-    if host not in LOOPBACK or port is None:
+    try:
+        parsed = urlparse(base_url)
+        host, port = (parsed.hostname or "").lower(), parsed.port
+    except ValueError:
+        return None
+    if (parsed.scheme not in {"http", "https"} or parsed.username is not None
+            or host not in LOOPBACK or port is None or port == 0):
         return None
     inference = (settings or current_settings()).inference
     if port == inference.port and (inference.host or "").lower() in LOOPBACK:
@@ -275,13 +293,15 @@ async def ollama_request(client: httpx.AsyncClient, host: str, port: int, path: 
                          settings: AppSettings | None = None, scheduler_policy: str | None = None,
                          stream: bool = False) -> httpx.Response:
     """POST a native Ollama generate or chat request with the policy keep_alive (the only sender)."""
-    address = f"[{host}]" if ":" in host and not host.startswith("[") else host
-    url = f"http://{address}:{int(port)}{path}"
+    if path not in {"/api/generate", "/api/chat"}:
+        raise ValueError("Unsupported native Ollama request route")
+    url = (loopback_model_url(host, port, path) if release
+           else httpx.URL(scheme="http", host=host.strip("[]"), port=int(port), path=path))
     payload = ollama_body(model, body, release=release, settings=settings, port=port,
                           scheduler_policy=scheduler_policy)
     if stream:
-        return await client.send(client.build_request("POST", url, json=payload), stream=True)
-    return await client.post(url, json=payload)
+        return await client.send(client.build_request("POST", url, json=payload), stream=True, follow_redirects=False)
+    return await client.post(url, json=payload, follow_redirects=False)
 
 
 async def touch_ollama_if_resident(base_url: str, model: str, api_key: str = "",
@@ -303,7 +323,7 @@ async def touch_ollama_if_resident(base_url: str, model: str, api_key: str = "",
     host, port = parsed.hostname or "127.0.0.1", int(parsed.port or 11434)
     try:
         async with httpx.AsyncClient(timeout=5.0, trust_env=False, headers=inference_headers(api_key)) as client:
-            ps = await client.get(f"http://{host}:{port}/api/ps")
+            ps = await client.get(loopback_model_url(host, port, "/api/ps"), follow_redirects=False)
             ps.raise_for_status()
             listing = [m for m in (ps.json().get("models") or []) if isinstance(m, dict)]
             note_ollama_ps(port, listing)

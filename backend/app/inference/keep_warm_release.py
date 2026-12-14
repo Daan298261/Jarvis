@@ -24,7 +24,7 @@ import psutil
 from ..config import AppSettings
 from .backends import LMSTUDIO_ALIASES, OLLAMA_ALIASES, inference_headers, parse_models_payload
 from .idle_unload import IDLE_UNLOAD
-from .keep_alive import current_settings, idle_unload_seconds, is_denied, keep_warm_enabled, ollama_request
+from .keep_alive import current_settings, idle_unload_seconds, is_denied, keep_warm_enabled, loopback_model_url, ollama_request
 from .loaded_models import FRONT, LLAMA_SERVER, LMSTUDIO, LOADED, OLLAMA, WORKER, Entry, canonical
 
 log = logging.getLogger(__name__)
@@ -139,12 +139,11 @@ class _Selection:
 
 
 async def _release_ollama(host: str, port: int, key: str, factory: ClientFactory, selection: _Selection) -> dict[str, Any]:
-    base = f"http://{host}:{port}"
     row = _row(OLLAMA, f"{host}:{port}")
 
     async with factory(key) as client:
         async def loaded() -> list[str]:
-            response = await client.get(base + "/api/ps")
+            response = await client.get(loopback_model_url(host, port, "/api/ps"), follow_redirects=False)
             response.raise_for_status()
             return parse_models_payload("/api/ps", response.json())
 
@@ -195,13 +194,12 @@ async def _release_ollama(host: str, port: int, key: str, factory: ClientFactory
 
 async def _release_lmstudio(host: str, port: int, key: str, factory: ClientFactory, cli_runner: CliRunner,
                             selection: _Selection) -> dict[str, Any]:
-    base = f"http://{host}:{port}"
     row = _row(LMSTUDIO, f"{host}:{port}")
 
     async with factory(key) as client:
         async def native() -> list[tuple[str, str]] | None:
             """(model key, instance id) pairs from LM Studio's native API; ``None`` without inventory."""
-            response = await client.get(base + "/api/v1/models")
+            response = await client.get(loopback_model_url(host, port, "/api/v1/models"), follow_redirects=False)
             if not response.is_success:
                 return None
             body = response.json()
@@ -212,7 +210,7 @@ async def _release_lmstudio(host: str, port: int, key: str, factory: ClientFacto
                     for i in (m.get("loaded_instances") or []) if isinstance(i, dict) and i.get("id")]
 
         async def legacy() -> list[tuple[str, str]]:
-            response = await client.get(base + "/api/v0/models")
+            response = await client.get(loopback_model_url(host, port, "/api/v0/models"), follow_redirects=False)
             response.raise_for_status()
             body = response.json()
             data = body.get("data") if isinstance(body, dict) else None
@@ -243,7 +241,7 @@ async def _release_lmstudio(host: str, port: int, key: str, factory: ClientFacto
                 continue
             try:
                 if use_native:
-                    response = await client.post(base + "/api/v1/models/unload", json={"instance_id": instance})
+                    response = await client.post(loopback_model_url(host, port, "/api/v1/models/unload"), follow_redirects=False, json={"instance_id": instance})
                     response.raise_for_status()
                 else:
                     from .lmstudio_server import lmstudio_cli
@@ -503,7 +501,7 @@ async def repin_loaded_models(
         for host, port, key in _endpoints(app, OLLAMA_ALIASES, OLLAMA_DEFAULT_PORT):
             try:
                 async with factory(key) as client:
-                    response = await client.get(f"http://{host}:{port}/api/ps")
+                    response = await client.get(loopback_model_url(host, port, "/api/ps"), follow_redirects=False)
                     response.raise_for_status()
                     resident = parse_models_payload("/api/ps", response.json())
                     for name in resident:
