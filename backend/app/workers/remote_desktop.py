@@ -5,10 +5,10 @@ UI-Automation protocol and does not send credentials.
 """
 from __future__ import annotations
 
+import ctypes
 import platform
+from pathlib import Path
 import re
-import shutil
-import subprocess
 from typing import Any
 
 _HOST_OK = re.compile(r"^[A-Za-z0-9._:-]+$")
@@ -39,12 +39,19 @@ def launch_rdp(host: str) -> dict[str, Any]:
             "command": command,
             "reason": "RDP client launch from the leader is Windows-only (mstsc).",
         }
-    executable = shutil.which(command[0]) or command[0]
     try:
-        subprocess.Popen(  # noqa: S603 — argv list, host already validated
-            [executable, *command[1:]],
-            close_fds=True,
-        )
+        system_dir = ctypes.create_unicode_buffer(32768)
+        length = ctypes.windll.kernel32.GetSystemDirectoryW(system_dir, len(system_dir))
+        if not 0 < length < len(system_dir):
+            raise OSError("Could not locate the Windows system directory")
+        executable = str(Path(system_dir.value) / "mstsc.exe")
+        shell_execute = ctypes.windll.shell32.ShellExecuteW
+        shell_execute.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p,
+                                  ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_int]
+        shell_execute.restype = ctypes.c_ssize_t
+        result = shell_execute(None, "open", executable, f"/v:{validate_rdp_host(host)}", None, 1)
+        if result <= 32:
+            raise OSError(f"Remote Desktop could not be opened (Windows error {result})")
     except OSError as exc:
         return {
             "started": False,

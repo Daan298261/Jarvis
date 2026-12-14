@@ -136,7 +136,7 @@ class CleanReinstallStartBody(BaseModel):
     )
     setup_exe: str | None = Field(
         default=None,
-        description="Optional JarvisSetup.exe path; staged to TEMP if under owned roots.",
+        description="Deprecated. Omit or send null; only the locally registered installer is allowed.",
     )
 
 

@@ -266,14 +266,23 @@ def discover_archive_path(manifest_path: Path, archive_path: str | None) -> Path
     )
 
 
+def _is_7z_binary(path: Path) -> bool:
+    allowed = {"7z.exe", "7za.exe", "7zr.exe"} if sys.platform == "win32" else {"7z", "7za", "7zr"}
+    return path.name.lower() in allowed and path.resolve().name.lower() in allowed
+
+
 def find_7z_executable() -> str | None:
     configured = (os.environ.get("JARVIS_7Z_PATH") or "").strip()
-    if configured and Path(configured).is_file():
-        return configured
+    if configured:
+        path = Path(configured).expanduser()
+        if path.is_absolute() and path.is_file() and _is_7z_binary(path):
+            return str(path.resolve())
     for name in ("7z", "7za", "7zr"):
         found = shutil.which(name)
         if found:
-            return found
+            path = Path(found)
+            if path.is_absolute() and path.is_file() and _is_7z_binary(path):
+                return str(path.resolve())
     if sys.platform == "win32":
         for candidate in (
             Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "7-Zip" / "7z.exe",
@@ -502,7 +511,7 @@ def extract_with_7z(archive_path: Path, password: str, dest_dir: Path) -> list[s
     if not exe:
         raise ArchiveFailed("7-Zip executable not found (install 7z or set JARVIS_7Z_PATH)", detail="7z_missing")
     exe_path = Path(exe).expanduser()
-    if not exe_path.is_file():
+    if not exe_path.is_absolute() or not exe_path.is_file() or not _is_7z_binary(exe_path):
         raise ArchiveFailed("7-Zip executable not found (install 7z or set JARVIS_7Z_PATH)", detail="7z_missing")
     job_root = jobs_root()
     archive = assert_path_allowed(archive_path)
@@ -518,10 +527,11 @@ def extract_with_7z(archive_path: Path, password: str, dest_dir: Path) -> list[s
         "-y",
         "-bso0",
         "-bsp0",
+        "--",  # all following arguments are literal archive paths, never switches
         str(archive),
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, check=False, shell=False)
+        proc = subprocess.run(cmd, executable=str(exe_path), capture_output=True, check=False, shell=False)
     except OSError as exc:
         raise ArchiveFailed("failed to invoke 7-Zip", detail=type(exc).__name__) from exc
     if proc.returncode != 0:
