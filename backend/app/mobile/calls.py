@@ -6,7 +6,6 @@ import hashlib
 import importlib.util
 import io
 import json
-import os
 import time
 import uuid
 import wave
@@ -39,17 +38,12 @@ def capabilities():
 
 
 def ice_servers():
-    url = os.environ.get("JARVIS_TURN_URL")
-    if not url:
+    from .infrastructure import configured_turn_credentials
+
+    ice = configured_turn_credentials()
+    if ice is None:
         return []
-    import base64
-    import hashlib
-    import hmac
-    secret = os.environ.get("JARVIS_TURN_SECRET", "")
-    if not secret:
-        return []
-    username = str(int(time.time()) + 600)
-    credential = base64.b64encode(hmac.new(secret.encode(), username.encode(), hashlib.sha1).digest()).decode()
+    url, username, credential = ice
     return [{"urls": [url], "username": username, "credential": credential}]
 
 

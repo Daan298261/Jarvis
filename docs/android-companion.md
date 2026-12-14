@@ -134,15 +134,18 @@ providers; this does not download model weights.
 | Variable | Role |
 | --- | --- |
 | `JARVIS_PUSH_URL` / `JARVIS_PUSH_CREDENTIAL` | Operator-hosted opaque FCM push broker |
-| `JARVIS_TURN_URL` / `JARVIS_TURN_SECRET` | coturn REST shared-secret ICE |
+| `JARVIS_TURN_URL` / `JARVIS_TURN_USERNAME` / `JARVIS_TURN_PASSWORD` / `JARVIS_TURN_EXPIRES_AT` | Short-lived external TURN-over-TLS credential |
 | `JARVIS_FIREBASE_CLIENT_CONFIG` | Path to **public** Android client JSON for APK builds |
 
 Owner API `GET /api/mobile/manage/infrastructure` returns booleans only for whether
 each piece is configured (no credentials echoed). Device call capabilities mirror
 push/TURN readiness for the companion UI.
 
-Configure TURN using `JARVIS_TURN_URL` and `JARVIS_TURN_SECRET` (coturn REST
-shared-secret authentication). Push configuration uses `JARVIS_PUSH_URL` and
+Provision short-lived relay credentials externally and configure a `turns:` URL.
+`JARVIS_TURN_EXPIRES_AT` is the Unix timestamp of expiry; ANZU accepts up to 15 minutes
+remaining. Renew credentials in the service environment as needed. Legacy
+`JARVIS_TURN_SECRET` is no longer used; direct call support is unchanged.
+Push configuration uses `JARVIS_PUSH_URL` and
 `JARVIS_PUSH_CREDENTIAL`; the adapter sends only destination registration token,
 opaque event ID and event kind. A real FCM project and compatible push service are
 required.
@@ -156,8 +159,8 @@ required.
 2. **Push broker** — Run an opaque FCM push broker you operate, then set
    `JARVIS_PUSH_*` on the Jarvis desktop and restart Jarvis. Remote reachability is
    Tailscale only ([`rfcs/0215-remote-companion-pairing.md`](rfcs/0215-remote-companion-pairing.md)).
-3. **TURN** — Deploy and configure coturn (REST shared-secret) on a reachable host;
-   set `JARVIS_TURN_URL` and `JARVIS_TURN_SECRET` on Jarvis.
+3. **TURN** - Provision an operator-controlled TLS relay and short-lived credentials;
+   see the environment variables above.
 4. **APK** — In the desktop companion panel, **Prepare connection**, then build a
    personalized release APK so endpoints and pins match (includes Firebase client
    fields when configured).

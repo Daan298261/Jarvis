@@ -60,13 +60,27 @@ def firebase_client_config_ready() -> bool:
     )
 
 
+def configured_turn_credentials() -> tuple[str, str, str] | None:
+    """Use externally provisioned short-lived TURN-over-TLS credentials."""
+    import time
+
+    url = _env("JARVIS_TURN_URL")
+    username = _env("JARVIS_TURN_USERNAME")
+    password = _env("JARVIS_TURN_PASSWORD")
+    try:
+        expires = int(_env("JARVIS_TURN_EXPIRES_AT"))
+    except ValueError:
+        return None
+    if not url.startswith("turns:") or not username or not password or not time.time() + 30 < expires <= time.time() + 900:
+        return None
+    return url, username, password
+
+
 def infrastructure_readiness() -> dict[str, bool]:
     push_url = _env("JARVIS_PUSH_URL")
     push_credential = _env("JARVIS_PUSH_CREDENTIAL")
-    turn_url = _env("JARVIS_TURN_URL")
-    turn_secret = _env("JARVIS_TURN_SECRET")
     return {
         "push_configured": bool(push_url and push_credential and _https_push_url(push_url)),
-        "turn_configured": bool(turn_url and turn_secret),
+        "turn_configured": configured_turn_credentials() is not None,
         "firebase_client_config_configured": firebase_client_config_ready(),
     }

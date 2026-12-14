@@ -13,6 +13,9 @@ def clean_env(monkeypatch):
         "JARVIS_PUSH_CREDENTIAL",
         "JARVIS_TURN_URL",
         "JARVIS_TURN_SECRET",
+        "JARVIS_TURN_USERNAME",
+        "JARVIS_TURN_PASSWORD",
+        "JARVIS_TURN_EXPIRES_AT",
         "JARVIS_FIREBASE_CLIENT_CONFIG",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -35,11 +38,24 @@ def test_push_requires_https_and_credential(clean_env, monkeypatch):
     assert infrastructure.infrastructure_readiness()["push_configured"] is False
 
 
-def test_turn_requires_url_and_secret(clean_env, monkeypatch):
+def test_turn_requires_tls_and_short_lived_credentials(clean_env, monkeypatch):
+    import time
+
+    from app.mobile.calls import ice_servers
+
     monkeypatch.setenv("JARVIS_TURN_URL", "turn:turn.example.com:3478")
+    monkeypatch.setenv("JARVIS_TURN_SECRET", "old-shared-secret")
     assert infrastructure.infrastructure_readiness()["turn_configured"] is False
-    monkeypatch.setenv("JARVIS_TURN_SECRET", "shared-secret")
+    assert ice_servers() == []
+    monkeypatch.setenv("JARVIS_TURN_USERNAME", "dedicated-relay-user")
+    monkeypatch.setenv("JARVIS_TURN_PASSWORD", "test-relay-password")
+    monkeypatch.setenv("JARVIS_TURN_EXPIRES_AT", str(int(time.time()) + 600))
+    assert ice_servers() == []
+    monkeypatch.setenv("JARVIS_TURN_URL", "turns:turn.example.com:5349")
     assert infrastructure.infrastructure_readiness()["turn_configured"] is True
+    assert ice_servers()[0]["username"] == "dedicated-relay-user"
+    monkeypatch.setenv("JARVIS_TURN_EXPIRES_AT", str(int(time.time())))
+    assert ice_servers() == []
 
 
 def test_firebase_client_config_validates_public_json(tmp_path, clean_env, monkeypatch):
