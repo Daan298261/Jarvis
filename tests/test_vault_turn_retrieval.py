@@ -21,6 +21,7 @@ def vault_with_router_only(tmp_path, monkeypatch):
     vault_root.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr("app.memory.obsidian_vault.data_dir", lambda: data_root)
     reset_vault_store()
+    monkeypatch.setattr("app.config.live_allowed_directories", lambda *_: [str(vault_root)])
     bind_vault(str(vault_root), init_layout=False)
     stop_watch()
     (vault_root / "_Config").mkdir(parents=True, exist_ok=True)

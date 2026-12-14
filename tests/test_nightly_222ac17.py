@@ -256,6 +256,7 @@ async def test_remember_stores_repo_and_vault_and_recall_finds_it(jarvis_env, mo
     monkeypatch.setattr("app.memory.obsidian_vault.data_dir", lambda: data_root)
     reset_context_repo_store()
     reset_vault_store()
+    monkeypatch.setattr("app.config.live_allowed_directories", lambda *_: [str(vault)])
     bind_vault(str(vault), init_layout=True)
     try:
         prompt = "Remember that the porch code is blue"

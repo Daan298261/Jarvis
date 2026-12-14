@@ -19,6 +19,7 @@ def vault_with_decoy(tmp_path, monkeypatch):
     monkeypatch.setattr("app.memory.obsidian_vault.data_dir", lambda: data_root)
     stop_watch()
     reset_vault_store()
+    monkeypatch.setattr("app.config.live_allowed_directories", lambda *_: [str(vault_root)])
     bind_vault(str(vault_root), init_layout=True)
     stop_watch()
     (vault_root / "Decoy.md").write_text(

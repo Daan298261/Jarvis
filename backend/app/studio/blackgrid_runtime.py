@@ -308,6 +308,11 @@ async def submit_hr_endless_job(
     chunk_frames: int = 39,
     reference_images: list[str] | None = None,
 ) -> dict[str, Any]:
+    from ..config import LOCAL_NETWORK_SCOPE, live_allowed_directories
+    from ..tools.safety import resolve_allowed_path
+
+    roots = [root for root in live_allowed_directories() if root != LOCAL_NETWORK_SCOPE]
+    authorized_images = [resolve_allowed_path(raw, roots) for raw in reference_images or []]
     snap = await status()
     if not snap.get("running"):
         started = await start()
@@ -315,8 +320,7 @@ async def submit_hr_endless_job(
             raise RuntimeError(started.get("detail") or "ComfyUI is not running.")
     client = _client()
     uploaded: list[str] = []
-    for raw in reference_images or []:
-        path = Path(raw).expanduser()
+    for path in authorized_images:
         if path.is_file():
             meta = await client.upload_image(path)
             uploaded.append(str(meta.get("name") or path.name))

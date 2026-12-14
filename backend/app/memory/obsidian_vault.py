@@ -502,7 +502,7 @@ def ensure_default_vault(*, configured_path: str = "", init_layout: bool = True)
     use_layout = init_layout
     raw = (configured_path or "").strip()
     if raw:
-        candidate = Path(raw).expanduser()
+        candidate = resolve_vault_scope(raw)
         if candidate.exists() and not candidate.is_dir():
             candidate = default_vault_path()
             use_layout = True
@@ -517,8 +517,21 @@ def ensure_default_vault(*, configured_path: str = "", init_layout: bool = True)
     return {**result, "created": True, "vault_path": str(Path(candidate).expanduser().resolve())}
 
 
+def resolve_vault_scope(vault_path: str) -> Path:
+    from ..config import LOCAL_NETWORK_SCOPE, live_allowed_directories, load_settings
+    from ..tools.safety import resolve_allowed_path
+
+    roots = live_allowed_directories(load_settings().allowed_directories)
+    roots = [root for root in roots if root != LOCAL_NETWORK_SCOPE]
+    roots.extend((str(data_dir()), str(default_vault_path())))
+    try:
+        return resolve_allowed_path(vault_path, roots)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise ValueError("Vault must be inside an allowed directory") from exc
+
+
 def bind_vault(vault_path: str, *, init_layout: bool = False) -> dict[str, Any]:
-    resolved = Path(vault_path).expanduser().resolve()
+    resolved = resolve_vault_scope(vault_path)
     if not resolved.is_dir():
         raise ValueError(f"Vault path is not a directory: {vault_path}")
     if init_layout:

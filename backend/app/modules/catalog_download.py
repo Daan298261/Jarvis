@@ -249,10 +249,10 @@ def _set_job(job_id: str, **kwargs: Any) -> DownloadJob:
 def _dest_root(dest: str, dest_path: str = "") -> Path:
     raw = str(dest_path or "").strip()
     if raw:
-        from ..config import live_allowed_directories
+        from ..config import LOCAL_NETWORK_SCOPE, live_allowed_directories
         from ..tools.safety import resolve_allowed_path
 
-        allowed = live_allowed_directories()
+        allowed = [root for root in live_allowed_directories() if root != LOCAL_NETWORK_SCOPE]
         resolved = resolve_allowed_path(raw, allowed)
         if resolved.is_file():
             raise ValueError("dest_path must be a folder")
@@ -274,10 +274,16 @@ def _dest_root(dest: str, dest_path: str = "") -> Path:
 
 
 def _safe_dest_dir(root: Path, slug: str) -> Path:
-    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "-", slug).strip("-") or "module"
-    dest = (root / cleaned).resolve()
-    if not str(dest).startswith(str(root.resolve())):
-        raise ValueError("destination escapes sandbox")
+    from ..tools.safety import resolve_allowed_path
+
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "-", slug).strip("-.") or "module"
+    base = root.resolve()
+    try:
+        dest = resolve_allowed_path(str(base / cleaned), [str(base)])
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise ValueError("destination escapes sandbox") from exc
+    if dest != base / cleaned or dest.parent != base:
+        raise ValueError("destination must be a direct child of the sandbox")
     return dest
 
 

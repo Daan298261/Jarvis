@@ -653,6 +653,7 @@ def vault(tmp_path, monkeypatch):
         folder.mkdir()
     monkeypatch.setattr("app.memory.obsidian_vault.data_dir", lambda: meta)
     reset_vault_store()
+    monkeypatch.setattr("app.config.live_allowed_directories", lambda *_: [str(root)])
     bind_vault(str(root), init_layout=True)
     stop_watch()
     (outside / "id_ed25519").write_text("-----BEGIN OPENSSH PRIVATE KEY----- OUTSIDE-SECRET-91\n")

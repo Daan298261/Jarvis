@@ -322,9 +322,13 @@ class Investigations:
                 if row["kind"] != "browser" or value != row["snapshot"]:
                     raise PermissionError("Endpoint must match the prepared browser target")
             if (key in path_keys or key.endswith("_path")) and isinstance(value, str):
-                candidate = snapshot if snapshot and value in {row["target"], row["snapshot"]} else Path(value).resolve()
-                if candidate is None or not candidate.resolve().is_relative_to(base):
-                    raise PermissionError(f"{key} must remain inside the prepared investigation")
+                from ..tools.safety import resolve_allowed_path
+
+                raw = str(snapshot) if snapshot and value in {row["target"], row["snapshot"]} else value
+                try:
+                    candidate = resolve_allowed_path(raw, [str(base)])
+                except (OSError, ValueError, RuntimeError) as exc:
+                    raise PermissionError(f"{key} must remain inside the prepared investigation") from exc
                 return await asyncio.to_thread(provision.linux_path, str(candidate))
             if key == "native_mount_approved" and value:
                 raise PermissionError("DMG mounting is not admitted on this host")

@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from pathlib import Path
-
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -82,6 +80,8 @@ async def submit_job(body: SubmitJobBody, _owner=Owner) -> dict[str, Any]:
             chunk_frames=body.chunk_frames,
             reference_images=body.reference_images,
         )
+    except PermissionError as exc:
+        raise HTTPException(status_code=400, detail="Reference image is outside authorized workspace") from exc
     except Exception as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -99,10 +99,11 @@ async def list_outputs(_owner=Owner) -> dict[str, Any]:
 @router.get("/output-file")
 async def output_file(path: str, _owner=Owner):
     root = blackgrid_runtime.output_dir().resolve()
-    candidate = Path(path).expanduser().resolve()
+    from ..tools.safety import resolve_allowed_path
+
     try:
-        candidate.relative_to(root)
-    except ValueError as exc:
+        candidate = resolve_allowed_path(path, [str(root)])
+    except (OSError, ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=400, detail="Path is outside ComfyUI output") from exc
     if not candidate.is_file():
         raise HTTPException(status_code=404, detail="File not found")

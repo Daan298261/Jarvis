@@ -840,16 +840,11 @@ def select_discovered_gguf(path: str, *, models_root: Path | None = None) -> Run
     if not raw:
         raise ValueError("path is required")
     items = discover_ggufs() if models_root is None else discover_ggufs(models_root)
-    try:
-        target_key = str(Path(raw).expanduser().resolve()).replace("\\", "/").lower()
-    except OSError:
-        target_key = raw.replace("\\", "/").lower()
+    # Match the caller string to a server-discovered file before any I/O.
+    target_key = os.path.normcase(os.path.normpath(os.path.expanduser(raw)))
     match: DiscoveredGguf | None = None
     for item in items:
-        try:
-            key = str(Path(item.path).resolve()).replace("\\", "/").lower()
-        except OSError:
-            key = item.path.replace("\\", "/").lower()
+        key = os.path.normcase(os.path.normpath(item.path))
         if key == target_key or item.path == raw:
             match = item
             break

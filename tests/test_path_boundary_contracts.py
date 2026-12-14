@@ -12,3 +12,9 @@ def test_owned_root_acknowledgment_is_exact_and_does_not_resolve(tmp_path):
 def test_explicit_unc_scope_keeps_permitted_document():
     path = resolve_allowed_path(r'\\fileserver\team\case\notes.txt', [r'\\fileserver\team\case'])
     assert path.name == 'notes.txt'
+
+
+def test_catalog_install_uses_named_child_of_download_root(tmp_path):
+    from app.modules.catalog_download import _safe_dest_dir
+
+    assert _safe_dest_dir(tmp_path, 'example module') == tmp_path / 'example-module'

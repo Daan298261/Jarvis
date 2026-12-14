@@ -110,11 +110,29 @@ def _git_out(cwd: str | Path, args: list[str]) -> str:
 
 
 def resolve_repo(path: str | Path | None = None) -> Path:
-    target = Path(path).expanduser().resolve() if path else repo_root()
+    if path:
+        from ..config import LOCAL_NETWORK_SCOPE, live_allowed_directories, load_settings
+        from ..tools.safety import resolve_allowed_path
+
+        roots = live_allowed_directories(load_settings().allowed_directories)
+        roots = [root for root in roots if root != LOCAL_NETWORK_SCOPE]
+        roots.extend((str(repo_root()), str(data_dir()), str(worktrees_root())))
+        try:
+            target = resolve_allowed_path(str(path), roots)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise WorktreeError("Git repository must be in an authorized workspace") from exc
+    else:
+        target = repo_root()
     probe = run_git(target, ["rev-parse", "--show-toplevel"], check=False)
     if probe.returncode != 0:
         raise WorktreeError(f"{target} is not a git repository")
-    return Path(probe.stdout.strip()).resolve()
+    toplevel = Path(probe.stdout.strip()).resolve()
+    if path:
+        try:
+            return resolve_allowed_path(str(toplevel), roots)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise WorktreeError("Git top-level must be in an authorized workspace") from exc
+    return toplevel
 
 
 def current_commit(repo: Path) -> str:
