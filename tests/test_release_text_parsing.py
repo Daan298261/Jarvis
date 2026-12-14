@@ -16,4 +16,3 @@ def test_final_marker_and_think_blocks():
 def test_coordinate_spacing_keeps_existing_guard():
     assert not validate_typed_text("12 , 34").ok
     assert validate_typed_text("Send 12, 34 units").ok
-
