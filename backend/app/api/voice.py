@@ -38,17 +38,27 @@ class SpeakIn(BaseModel):
     model: str | None = Field(default=None, max_length=120)
 
 
-async def _stt_error_response(exc: VoiceSTTError) -> JSONResponse:
-    status = exc.status or await asyncio.to_thread(voice_status)
-    return JSONResponse(
-        status_code=503,
-        content={
-            "error": exc.code,
-            "detail": str(exc),
-            "install_hint": exc.install_hint or status.get("install_hint", ""),
-            "voice_status": status,
-        },
+async def _stt_error_response(code: str) -> JSONResponse:
+    # Select only public messages. Never expose a voice backend exception's
+    # diagnostic text, embedded status, or paths in the response.
+    choices = (
+        ("stt_needs_ffmpeg", "Audio conversion requires FFmpeg."),
+        ("stt_convert_failed", "The audio could not be converted."),
+        ("stt_unavailable", "Speech recognition is unavailable."),
+        ("stt_model_missing", "The speech recognition model is unavailable."),
+        ("stt_empty", "No clear speech was detected."),
     )
+    public_code, detail = next(
+        ((kind, text) for kind, text in choices if code == kind),
+        ("stt_failed", "Speech recognition could not complete."),
+    )
+    status = await asyncio.to_thread(voice_status)
+    return JSONResponse(status_code=503, content={
+        "error": public_code,
+        "detail": detail,
+        "install_hint": status.get("install_hint", ""),
+        "voice_status": status,
+    })
 
 
 @router.get("/status")
@@ -91,12 +101,10 @@ async def voice_listen(audio: UploadFile = File(...), autonomy: str | None = For
     try:
         transcript = await transcribe_audio(data, audio.filename or "audio.webm")
     except VoiceSTTError as exc:
-        return await _stt_error_response(exc)
+        return await _stt_error_response(exc.code)
     except RuntimeError as exc:
         logging.getLogger(__name__).warning("Speech recognition failed (%s)", type(exc).__name__)
-        return await _stt_error_response(
-            VoiceSTTError("Speech recognition could not complete.", code="stt_failed")
-        )
+        return await _stt_error_response("stt_failed")
     IDLE_UNLOAD.touch()  # an owner-started task is a real owner turn: lifts the hold before it loads
     task = await AGENT.create_task(transcript, autonomy)
     return {
@@ -114,12 +122,10 @@ async def voice_transcribe(audio: UploadFile = File(...)):
     try:
         transcript = await transcribe_audio(data, audio.filename or "audio.webm")
     except VoiceSTTError as exc:
-        return await _stt_error_response(exc)
+        return await _stt_error_response(exc.code)
     except RuntimeError as exc:
         logging.getLogger(__name__).warning("Speech recognition failed (%s)", type(exc).__name__)
-        return await _stt_error_response(
-            VoiceSTTError("Speech recognition could not complete.", code="stt_failed")
-        )
+        return await _stt_error_response("stt_failed")
     return {"transcript": transcript}
 
 

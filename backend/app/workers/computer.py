@@ -368,6 +368,11 @@ class UFOBackend(ComputerUseBackend):
         env = self._openai_env()
         cwd = None
         if kind.startswith("checkout:"):
+            if env.get("OPENAI_API_KEY") not in {None, "", "local"}:
+                return ToolResult(False, "", error=(
+                    "This UFO checkout requires a disk-based config for its model credential. "
+                    "ANZU does not store that credential in the checkout. Use the native desktop tool."
+                ))
             cwd = kind.split(":", 1)[1]
             env["PYTHONPATH"] = cwd + os.pathsep + env.get("PYTHONPATH", "")
             self._sync_local_llm_config(Path(cwd), env)
@@ -475,13 +480,12 @@ class UFOBackend(ComputerUseBackend):
         if base.endswith("/chat/completions"):
             base = base[: -len("/chat/completions")]
         model = env.get("JARVIS_UFO_API_MODEL") or "Qwen3.5-9B"
-        key = env.get("OPENAI_API_KEY") or "local"
         block = (
             "  VISUAL_MODE: false\n"
             "  REASONING_MODEL: false\n"
             '  API_TYPE: "openai"\n'
             f'  API_BASE: "{base}"\n'
-            f'  API_KEY: "{key}"\n'
+            '  API_KEY: "local"\n'
             f'  API_MODEL: "{model}"\n'
             '  API_VERSION: "2024-02-15-preview"\n'
         )

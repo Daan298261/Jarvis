@@ -379,7 +379,7 @@ def prepare_ffs(target: str, question: str, allowed: list[str] | None, task_id: 
     custody_path = idx / ffs_ingest.CUSTODY_FILE
     if not custody_path.is_file():
         atomic_json(custody_path, {
-            "investigation_id": row["id"], "source": str(source), "source_kind": stype,
+            "investigation_id": row["id"], "source_kind": stype,
             "task_id": row.get("task_id"), "tool_version": ffs_ingest.TOOL_VERSION,
             "source_stat_at_admission": ffs_ingest.source_stat(source), "sessions": [],
             "source_sha256": None, "manifest": None,

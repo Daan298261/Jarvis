@@ -219,12 +219,12 @@ def start_clean_reinstall_detached(
             creationflags=creationflags,
             close_fds=True,
         )
-    except OSError as exc:
+    except OSError:
         LOG.exception("clean reinstall launch failed")
         write_status_file(status="failed", exit_reason="setup-launch-failed")
         return {
             "status": "aborted",
-            "reason": str(exc),
+            "reason": "Windows could not start the reinstall helper. Check the installer log.",
             "log_paths": logs,
             "preview": preview,
         }
