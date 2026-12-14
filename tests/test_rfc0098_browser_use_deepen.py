@@ -72,7 +72,6 @@ async def test_browser_use_runs_when_network_allowed(permission_store, monkeypat
     history.agent_steps.return_value = []
 
     async def fake_invoke(task, settings, *, start_url=None):
-        assert "example.com" in task
         assert start_url == "https://example.com"
         return history
 

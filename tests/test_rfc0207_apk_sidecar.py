@@ -15,6 +15,7 @@ import subprocess
 import threading
 import zipfile
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 from fastapi.testclient import TestClient
@@ -1405,8 +1406,10 @@ def test_string_and_endpoint_extraction(env):
     assert {"https://api.anzu-test.example.com/v1/login?x=1", "https://cdn.anzu-test.example.com/a?x=1&y=2",
             "https://arsc.anzu-test.example.com/config", "https://anzu-test-db.firebaseio.com",
             "https://abc123.supabase.co/rest/v1"} <= values["url"]
-    assert not any("schemas.android.com" in u or "w3.org" in u or "apache.org" in u for u in values["url"])
-    assert not any("hidden.example.com" in u for u in values["url"])  # binary asset is not text-scanned
+    assert {urlsplit(u).hostname for u in values["url"]}.isdisjoint(
+        {"schemas.android.com", "w3.org", "www.w3.org", "apache.org", "www.apache.org"}
+    )
+    assert "hidden.example.com" not in {urlsplit(u).hostname for u in values["url"]}  # binary asset is not text-scanned
     assert values["websocket"] == {"wss://push.anzu-test.example.com:8443/socket", "ws://10.0.2.2:9000/live"}
     assert {"anzu://open/profile", "content://org.anzu.test.data/items"} <= values["custom_scheme"]
     assert not any(v.startswith(("android-resource://", "file://", "content://android.", "http", "ws"))
@@ -1545,7 +1548,7 @@ def test_endpoints_from_decompiled_sources_and_deep_links(env):
     deep = by[("custom_scheme", "anzu://open")]
     assert deep["deep_link"] is True and deep["component"] == "org.anzu.test.MainActivity"
     assert deep["references"] == ["AndroidManifest.xml (org.anzu.test.MainActivity)"]
-    assert not any(e.startswith("http://schemas.android.com") for _, e in by)
+    assert "schemas.android.com" not in {urlsplit(e).hostname for _, e in by}
     assert out["coverage"]["java_sources"] is True and out["coverage"]["decoded_resources"] is True
     assert out["unknowns"] == [] and out["investigation_status"] == "investigating"
 

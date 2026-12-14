@@ -662,7 +662,6 @@ def test_bgp_sponsor_credit_is_in_the_wizard_corner():
     assert "PlaceSponsorLine(SponsorLine1, 'Made in the Netherlands'," in iss
     assert "PlaceSponsorLine(SponsorLine2, 'Sponsored by Black Grid Publishing'," in iss
     assert "#$2014" not in iss
-    assert "https://blackgridpublishing.com" in iss
     assert "ShellExec('open', 'https://blackgridpublishing.com', '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode)" in iss
     assert "crHand" in iss
     assert "procedure SponsorCreditClick" in iss
@@ -700,7 +699,7 @@ def test_bgp_sponsor_credit_is_in_the_wizard_corner():
     assert '"Made in the Netherlands"' in script
     assert '"Sponsored by Black Grid Publishing"' in script
     assert "\\u2014" not in script
-    assert "blackgridpublishing.com" in script
+    assert '"https://blackgridpublishing.com"' in script
     assert "LOGO_100 = 28" in script
     assert "LOGO_150 = 42" in script
     assert "SPONSOR_GAP_BEFORE_BACK = 16" in script

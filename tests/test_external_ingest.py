@@ -46,7 +46,7 @@ class _InstagramHandler(httpx.AsyncBaseTransport):
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         if "oembed" in str(request.url):
             return httpx.Response(404, text="not found")
-        if "instagram.com" in str(request.url.host or ""):
+        if request.url.host in {"instagram.com", "www.instagram.com"}:
             return httpx.Response(200, text=INSTAGRAM_CAROUSEL_HTML, headers={"content-type": "text/html"})
         return httpx.Response(404, text="missing")
 

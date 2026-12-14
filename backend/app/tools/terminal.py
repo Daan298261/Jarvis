@@ -5389,7 +5389,7 @@ _BAKE_VALUE_FLAGS = frozenset(
 )
 _HCL_DOCKERFILE = re.compile(r"dockerfile\s*=\s*\"([^\"]+)\"", re.I)
 _HCL_DOCKERFILE_INLINE = re.compile(
-    r"dockerfile-inline\s*=\s*\"((?:\\.|[^\"])*)\"", re.I
+    r"dockerfile-inline\s*=\s*\"((?:\\.|[^\"\\])*)\"", re.I
 )
 _HCL_HEREDOC_INLINE = re.compile(
     r"dockerfile-inline\s*=\s*<<([-~]?)([A-Za-z_][A-Za-z0-9_]*)\s*\n",

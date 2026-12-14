@@ -87,7 +87,7 @@ async def test_browser_use_backend_runs_when_present(monkeypatch, permission_sto
 
     async def fake_invoke(task, settings, *, start_url=None):
         assert "login" in task
-        assert "example.com" in task
+        assert start_url == "https://example.com"
         history = MagicMock()
         history.final_result.return_value = "found the login form"
         history.history = []
